@@ -1,0 +1,15 @@
+# Llama 3.1 405B inference (Table 3): disaggregated serving, prefill and decode evaluated separately
+mode: inference
+serving: disaggregated
+parallelism: {dp: 1, tp: 4, pp: 1, ep: null}
+accelerator_chips: 4
+dtype: {weight: fp8, activation: bf16, kv_cache: bf16}
+phases:
+  prefill:
+    batch: 4
+    input_len: 65536
+  decode:
+    batch: 16
+    input_len: 65536
+    output_len: 8192
+    sample_steps: [0, 2048, 4096, 6144, 8191]   # representative decode steps (TPOT = mean)

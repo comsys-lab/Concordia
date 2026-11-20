@@ -1,0 +1,29 @@
+# TPU 8i-inspired inference accelerator (Table 2 of the paper)
+accelerator:
+  name: tpu8i_like
+  clock_ghz: 1.0                 # cycles -> seconds
+  compute_dies_per_chip: 1
+  cores_per_die: 2
+  arrays_per_core: 2             # two 256x256 PE arrays per core
+  array_dim: [256, 256]
+  scalesim_pod_grid: [1, 4]      # SCALE-Sim pods = 4 arrays of 256x256 (grid 1 x 4)
+  onchip_sram_mb: 384            # split equally over the pods (96 MB each)
+  sram_split: {ifmap: 0.333333, filter: 0.5, ofmap: 0.166667}   # 32 / 48 / 16 MB per pod
+
+memory:
+  offchip_capacity_gb: 288       # Tier 1 + Tier 2 per chip (Tier 1 = tier1_ratio x 288 GB)
+  tier1:
+    type: HBM3e
+    stacks: 8                    # inference chip integrates eight HBM stacks (Section 4.2, power)
+    bandwidth_gbps_per_stack: 1075
+  tier2:
+    ssd_per_chip: 4              # matched to accelerator-side PCIe lanes
+    mqsim_config: ssdconfig_micron9650max.xml
+    lpn_unit_kb: 16              # Tier 2 allocation / migration unit = one flash page
+    stripe_kb: 128               # striping over the SSDs of a chip
+    max_request_kb: 16           # per-page Tier 2 requests (set e.g. 128 to merge contiguous LPNs into larger requests)
+
+interconnect:
+  topology: ring                 # within the tensor-parallel group
+  link_bandwidth_gbps: 2400      # 2.4 TB/s per chip
+  link_latency_us: 1.0

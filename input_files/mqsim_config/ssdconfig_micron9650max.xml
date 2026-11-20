@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="us-ascii"?>
+<!--
+  Micron 9650 MAX-like SSD for the Concordia flash-based tiered memory study.
+  Public values (Micron 9650 product brief): PCIe Gen6 x4 NVMe, ~28 GB/s sequential read,
+  ~14 GB/s sequential write, TLC NAND, 16 KB page. Other values are representative ones.
+  - PCIe: 4 lanes x 7.0 GB/s (Gen6 64 GT/s minus protocol overhead) ~= 28 GB/s, full-duplex.
+  - Flash: 16 ch x 4 chips x 2 dies x 4 planes = 512 planes (128 dies); tR 40 us, tPROG 300 us, tBERS 3.5 ms,
+    channel 3600 MT/s (ONFI 5.x class). Measured in MQSim (16 KB requests, IDEAL FTL): random read ~23 GB/s,
+    70/30 mixed ~24 GB/s, random write ~4.5 GB/s.
+  - Block = 128 pages x 16 KB = 2 MB (larger blocks leave too few blocks per plane at the scaled capacity for
+    MQSim's GC / preconditioning).
+  - Block_No_Per_Plane is rewritten by concordia_sim so that the logical capacity matches the
+    Tier 2 capacity per SSD (Tier 2 capacity / SSDs per accelerator).
+  - Concordia extension parameters: FTL_Mode, FTL_Lookup_Latency, FTL_Update_Latency,
+    FTL_Core_Count, Mapping_Update_On_Critical_Path, GC_Disabled (see src/mqsim/src/ssd/Concordia_Ext.h).
+-->
+<Execution_Parameter_Set>
+	<Host_Parameter_Set>
+		<PCIe_Lane_Bandwidth>7.00000</PCIe_Lane_Bandwidth>
+		<PCIe_Lane_Count>4</PCIe_Lane_Count>
+		<SATA_Processing_Delay>400000</SATA_Processing_Delay>
+		<Enable_ResponseTime_Logging>false</Enable_ResponseTime_Logging>
+		<ResponseTime_Logging_Period_Length>1000000</ResponseTime_Logging_Period_Length>
+	</Host_Parameter_Set>
+	<Device_Parameter_Set>
+		<Seed>321</Seed>
+		<Enabled_Preconditioning>true</Enabled_Preconditioning>
+		<Memory_Type>FLASH</Memory_Type>
+		<HostInterface_Type>NVME</HostInterface_Type>
+		<IO_Queue_Depth>1024</IO_Queue_Depth>
+		<Queue_Fetch_Size>512</Queue_Fetch_Size>
+		<Caching_Mechanism>ADVANCED</Caching_Mechanism>
+		<Data_Cache_Sharing_Mode>SHARED</Data_Cache_Sharing_Mode>
+		<Data_Cache_Capacity>268435456</Data_Cache_Capacity>
+		<Data_Cache_DRAM_Row_Size>8192</Data_Cache_DRAM_Row_Size>
+		<Data_Cache_DRAM_Data_Rate>6400</Data_Cache_DRAM_Data_Rate>
+		<Data_Cache_DRAM_Data_Busrt_Size>64</Data_Cache_DRAM_Data_Busrt_Size>
+		<Data_Cache_DRAM_tRCD>14</Data_Cache_DRAM_tRCD>
+		<Data_Cache_DRAM_tCL>14</Data_Cache_DRAM_tCL>
+		<Data_Cache_DRAM_tRP>14</Data_Cache_DRAM_tRP>
+		<Address_Mapping>PAGE_LEVEL</Address_Mapping>
+		<Ideal_Mapping_Table>false</Ideal_Mapping_Table>
+		<CMT_Capacity>67108864</CMT_Capacity>
+		<CMT_Sharing_Mode>SHARED</CMT_Sharing_Mode>
+		<FTL_Mode>CONVENTIONAL</FTL_Mode>
+		<FTL_Lookup_Latency>300</FTL_Lookup_Latency>
+		<FTL_Update_Latency>1000</FTL_Update_Latency>
+		<FTL_Core_Count>4</FTL_Core_Count>
+		<Mapping_Update_On_Critical_Path>true</Mapping_Update_On_Critical_Path>
+		<GC_Disabled>false</GC_Disabled>
+		<Plane_Allocation_Scheme>CWDP</Plane_Allocation_Scheme>
+		<Transaction_Scheduling_Policy>OUT_OF_ORDER</Transaction_Scheduling_Policy>
+		<Overprovisioning_Ratio>0.07</Overprovisioning_Ratio>
+		<GC_Exec_Threshold>0.10000</GC_Exec_Threshold>
+		<GC_Block_Selection_Policy>GREEDY</GC_Block_Selection_Policy>
+		<Use_Copyback_for_GC>false</Use_Copyback_for_GC>
+		<Preemptible_GC_Enabled>false</Preemptible_GC_Enabled>
+		<GC_Hard_Threshold>0.020000</GC_Hard_Threshold>
+		<Dynamic_Wearleveling_Enabled>false</Dynamic_Wearleveling_Enabled>
+		<Static_Wearleveling_Enabled>false</Static_Wearleveling_Enabled>
+		<Static_Wearleveling_Threshold>100</Static_Wearleveling_Threshold>
+		<Preferred_suspend_erase_time_for_read>700000</Preferred_suspend_erase_time_for_read>
+		<Preferred_suspend_erase_time_for_write>700000</Preferred_suspend_erase_time_for_write>
+		<Preferred_suspend_write_time_for_read>100000</Preferred_suspend_write_time_for_read>
+		<Flash_Channel_Count>16</Flash_Channel_Count>
+		<Flash_Channel_Width>1</Flash_Channel_Width>
+		<Channel_Transfer_Rate>3600</Channel_Transfer_Rate>
+		<Chip_No_Per_Channel>4</Chip_No_Per_Channel>
+		<Flash_Comm_Protocol>NVDDR2</Flash_Comm_Protocol>
+		<Flash_Parameter_Set>
+			<Flash_Technology>TLC</Flash_Technology>
+			<CMD_Suspension_Support>ERASE</CMD_Suspension_Support>
+			<Page_Read_Latency_LSB>40000</Page_Read_Latency_LSB>
+			<Page_Read_Latency_CSB>40000</Page_Read_Latency_CSB>
+			<Page_Read_Latency_MSB>40000</Page_Read_Latency_MSB>
+			<Page_Program_Latency_LSB>300000</Page_Program_Latency_LSB>
+			<Page_Program_Latency_CSB>300000</Page_Program_Latency_CSB>
+			<Page_Program_Latency_MSB>300000</Page_Program_Latency_MSB>
+			<Block_Erase_Latency>3500000</Block_Erase_Latency>
+			<Block_PE_Cycles_Limit>10000</Block_PE_Cycles_Limit>
+			<Suspend_Erase_Time>1000</Suspend_Erase_Time>
+			<Suspend_Program_Time>500</Suspend_Program_Time>
+			<Die_No_Per_Chip>2</Die_No_Per_Chip>
+			<Plane_No_Per_Die>4</Plane_No_Per_Die>
+			<Block_No_Per_Plane>66</Block_No_Per_Plane>
+			<Page_No_Per_Block>128</Page_No_Per_Block>
+			<Page_Capacity>16384</Page_Capacity>
+			<Page_Metadat_Capacity>1872</Page_Metadat_Capacity>
+		</Flash_Parameter_Set>
+	</Device_Parameter_Set>
+</Execution_Parameter_Set>

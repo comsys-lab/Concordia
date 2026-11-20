@@ -1,0 +1,34 @@
+# Llama 3.1 405B inference, Tier 1 = 12.5% of the off-chip memory capacity (Section 4 default)
+name: llama31_405b_infer
+system: system/tpu8i_infer.yaml
+model: models/llama3.1_405b.yaml
+workload: workloads/llama31_infer.yaml
+
+tier1_ratio: 0.125
+phases: [prefill, decode]
+archs: [hbm_only, baseline, baseline_contig, ideal, concordia_nc, concordia]
+seed: 1
+
+simulation:
+  layers_simulated: 4          # identical layers: simulate 4 of 126 and scale (null = all layers)
+  placement_unit_kb: 2048      # data placement granularity (Tier 1 <-> Tier 2 migration unit)
+
+scalesim:
+  backend: auto                # auto | scalesim | analytical
+  max_operand_elements: 2000000
+
+placement:
+  policy: belady               # oracle placement (Section 2.1 / Section 4 near-oracle DeepTM substitute)
+  access_mode: promote_on_access   # promote_on_access | direct
+  lookahead_ops: 4             # proactive promotion / demotion distance
+
+concordia:
+  hotness_threshold: 5         # Section 2.3 definition (used for the Fig. 3 analysis)
+  upper_bound_margin_units: 0
+
+mqsim:
+  modes: [full, ideal, nogc]   # nogc / ideal are used for the GC / FTL breakdown
+  max_occupancy: 0.85          # SSD preconditioning occupancy upper bound
+  parallel: 6
+  timeout_s: null
+  steady_state: {window: 5, tolerance: 0.05, report_runs: 5, max_replays: 15}

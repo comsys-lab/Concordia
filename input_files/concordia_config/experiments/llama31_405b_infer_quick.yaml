@@ -1,0 +1,20 @@
+# Quick smoke-test version: 1 layer, one decode step, few replays
+name: llama31_405b_infer_quick
+system: system/tpu8i_infer.yaml
+model: models/llama3.1_405b.yaml
+workload: workloads/llama31_infer.yaml
+workload_overrides:
+  phases:
+    decode: {sample_steps: [4096]}
+tier1_ratio: 0.125
+phases: [decode]
+archs: [hbm_only, baseline, baseline_contig, ideal, concordia_nc, concordia]
+simulation: {layers_simulated: 1, placement_unit_kb: 2048}
+scalesim: {backend: analytical}
+placement: {policy: belady, access_mode: promote_on_access, lookahead_ops: 4}
+concordia: {hotness_threshold: 5, upper_bound_margin_units: 0}
+mqsim:
+  modes: [full, ideal, nogc]
+  max_occupancy: 0.85
+  parallel: 8
+  steady_state: {window: 3, tolerance: 0.05, report_runs: 2, max_replays: 6}
