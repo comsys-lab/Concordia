@@ -1,0 +1,14 @@
+# Llama 4 Maverick (400B total / 17B active parameters, 128 experts). Text model only (vision encoder not modeled).
+name: llama4-400b
+num_layers: 48
+hidden: 5120
+num_q_heads: 40
+num_kv_heads: 8
+head_dim: 128
+ffn_hidden: 16384    # dense FFN of every layer (= the shared expert of the MoE layers)
+vocab: 202048        # LM head / embedding are not modeled (<1% of the weights)
+moe:
+  num_experts: 128         # routed experts per MoE layer
+  top_k: 1                 # experts per token (uniformly random selection, Section 2.3)
+  expert_ffn_hidden: 8192
+  layer_step: 2            # every 2nd layer is an MoE layer (layers 1, 3, 5, ...)

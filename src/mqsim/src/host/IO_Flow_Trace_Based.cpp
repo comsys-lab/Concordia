@@ -90,12 +90,16 @@ Host_IO_Request *IO_Flow_Trace_Based::Generate_next_request()
 		rs.Read_requests++;
 		if (rs.First_read_arrival == INVALID_TIME)
 			rs.First_read_arrival = request->Arrival_time;
+		if (rs.Outstanding_reads++ == 0)
+			rs.Read_busy_since = request->Arrival_time;
 	}
 	else
 	{
 		rs.Write_requests++;
 		if (rs.First_write_arrival == INVALID_TIME)
 			rs.First_write_arrival = request->Arrival_time;
+		if (rs.Outstanding_writes++ == 0)
+			rs.Write_busy_since = request->Arrival_time;
 	}
 	STAT_generated_request_count++;
 
@@ -160,6 +164,8 @@ void IO_Flow_Trace_Based::NVMe_consume_io_request(Completion_Queue_Entry *io_req
 			rs.Sum_read_delay += now - request->Arrival_time;
 			if (now > rs.Last_read_completion)
 				rs.Last_read_completion = now;
+			if (rs.Outstanding_reads > 0 && --rs.Outstanding_reads == 0)
+				rs.Read_busy_time += now - rs.Read_busy_since;
 		}
 		else
 		{
@@ -168,6 +174,8 @@ void IO_Flow_Trace_Based::NVMe_consume_io_request(Completion_Queue_Entry *io_req
 			rs.Sum_write_delay += now - request->Arrival_time;
 			if (now > rs.Last_write_completion)
 				rs.Last_write_completion = now;
+			if (rs.Outstanding_writes > 0 && --rs.Outstanding_writes == 0)
+				rs.Write_busy_time += now - rs.Write_busy_since;
 		}
 	}
 	IO_Flow_Base::NVMe_consume_io_request(io_request);

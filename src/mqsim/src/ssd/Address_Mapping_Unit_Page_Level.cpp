@@ -1,3 +1,6 @@
+#include <fstream>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <assert.h>
 #include <stdexcept>
@@ -432,6 +435,11 @@ namespace SSD_Components
 			Concordia_issue_tp_write((stream_id_type)(key >> 32), (MVPN_type)(key & 0xffffffff));
 			return;
 		}
+		if (event->Type == 2) {
+			//Concordia: the firmware has processed a reservation; persist its translation page
+			Concordia_Ext::Persist_translation_page((uint64_t)(uintptr_t)event->Parameters);
+			return;
+		}
 		//Concordia: FTL firmware processing has finished for a batch of transactions
 		std::list<NVM_Transaction*>* transactions = (std::list<NVM_Transaction*>*)event->Parameters;
 		if (transactions != NULL) {
@@ -629,6 +637,18 @@ namespace SSD_Components
 			return true;
 		} else {//This is a write transaction
 			allocate_plane_for_user_write((NVM_Transaction_Flash_WR*)transaction);
+			if (Concordia_Ext::Active()) {
+				//Concordia: dynamic write frontier. The static schemes derive the plane from the LPN, so non-contiguous
+				//LPNs load the dies unevenly. A real FTL places a write on any die; writes are distributed round-robin
+				//(channel first, then chip, die, plane), independent of the LPN.
+				static uint64_t concordia_write_rr = 0;
+				AddressMappingDomain* d = domains[transaction->Stream_id];
+				uint64_t c = concordia_write_rr++;
+				transaction->Address.ChannelID = d->Channel_ids[(unsigned int)(c % d->Channel_no)];
+				transaction->Address.ChipID = d->Chip_ids[(unsigned int)((c / d->Channel_no) % d->Chip_no)];
+				transaction->Address.DieID = d->Die_ids[(unsigned int)((c / ((uint64_t)d->Channel_no * d->Chip_no)) % d->Die_no)];
+				transaction->Address.PlaneID = d->Plane_ids[(unsigned int)((c / ((uint64_t)d->Channel_no * d->Chip_no * d->Die_no)) % d->Plane_no)];
+			}
 			//there are too few free pages remaining only for GC
 			if (ftl->GC_and_WL_Unit->Stop_servicing_writes(transaction->Address)){
 				//Fix: make sure that a GC is running on this plane, otherwise the write may wait forever
@@ -835,7 +855,9 @@ namespace SSD_Components
 
 			allocate_page_in_plane_for_user_write(transaction, true);
 			transaction->Physical_address_determined = true;
-			Concordia_Ext::On_gc_write_mapped(transaction->Stream_id, transaction->LPA);
+			if (Concordia_Ext::On_gc_write_mapped(transaction->Stream_id, transaction->LPA) && transaction->RelatedErase != NULL) {
+				transaction->RelatedErase->Tracked_relocations++;
+			}
 
 			//the mapping entry should be updated
 			stream_id_type stream_id = transaction->Stream_id;
@@ -1426,6 +1448,12 @@ namespace SSD_Components
 		}
 
 		block_manager->Allocate_block_and_page_in_plane_for_user_write(stream_id, read_address);
+		//Fix: the page is only marked as written (no flash program is executed), so the in-flight program counter that
+		//the allocation increments must be decremented here. Otherwise the block looks as if it had an ongoing program
+		//forever, it is never selected as a GC victim, and the plane eventually runs out of free blocks (deadlock).
+		block_manager->Program_transaction_serviced(read_address);
+		//Fix: record the LPA in the flash page metadata (as preconditioning does), so that GC can relocate this page
+		flash_controller->Change_flash_page_status_for_preconditioning(read_address, lpa);
 		PPA_type ppa = Convert_address_to_ppa(read_address);
 		domain->Update_mapping_info(ideal_mapping_table, stream_id, lpa, ppa, read_sectors_bitmap);
 
@@ -1840,9 +1868,15 @@ namespace SSD_Components
 					if (domains[block->Stream_id]->GlobalTranslationDirectory[mpvn].MPPN != Convert_address_to_ppa(addr)) {
 						PRINT_ERROR("Inconsistency in the global translation directory when locking an MPVN!")
 					}
+					if (is_mvpn_locked_for_gc(block->Stream_id, mpvn)) {
+						continue;//Fix: already locked by the first call (this function is called again when a postponed GC starts)
+					}
                     Set_barrier_for_accessing_mvpn(block->Stream_id, mpvn);
 				} else {
 					LPA_type lpa = flash_controller->Get_metadata(addr.ChannelID, addr.ChipID, addr.DieID, addr.PlaneID, addr.BlockID, addr.PageID);
+					if (is_lpa_locked_for_gc(block->Stream_id, lpa)) {
+						continue;//Fix: already locked by the first call (see above)
+					}
 					LPA_type ppa = domains[block->Stream_id]->GlobalMappingTable[lpa].PPA;
 					if (domains[block->Stream_id]->CMT->Exists(block->Stream_id, lpa)) {
 						ppa = domains[block->Stream_id]->CMT->Retrieve_ppa(block->Stream_id, lpa);
@@ -1864,22 +1898,25 @@ namespace SSD_Components
 		}
 		domains[stream_id]->Locked_LPAs.erase(itr);
 
-		//If there are read requests waiting behind the barrier, then MQSim assumes they can be serviced with the actual page data that is accessed during GC execution
+		//Fix: upstream "serviced" the user transactions waiting behind the barrier by calling only this unit's own
+		//handler (which ignores non-mapping transactions) and deleted them, so the data cache / host interface were
+		//never notified and the user requests never completed (the closed-loop replay then waits forever). The waiting
+		//transactions are dispatched again now that GC has relocated the page (they access the new physical page).
+		std::list<NVM_Transaction*> waiting;
 		auto read_tr = domains[stream_id]->Read_transactions_behind_LPA_barrier.find(lpa);
 		while (read_tr != domains[stream_id]->Read_transactions_behind_LPA_barrier.end()) {
-			handle_transaction_serviced_signal_from_PHY((*read_tr).second);
-			delete (*read_tr).second;
+			waiting.push_back((*read_tr).second);
 			domains[stream_id]->Read_transactions_behind_LPA_barrier.erase(read_tr);
 			read_tr = domains[stream_id]->Read_transactions_behind_LPA_barrier.find(lpa);
 		}
-
-		//If there are write requests waiting behind the barrier, then MQSim assumes they can be serviced with the actual page data that is accessed during GC execution. This may not be 100% true for all write requests, but, to avoid more complexity in the simulation, we accept this assumption.
 		auto write_tr = domains[stream_id]->Write_transactions_behind_LPA_barrier.find(lpa);
 		while (write_tr != domains[stream_id]->Write_transactions_behind_LPA_barrier.end()) {
-			handle_transaction_serviced_signal_from_PHY((*write_tr).second);
-			delete (*write_tr).second;
+			waiting.push_back((*write_tr).second);
 			domains[stream_id]->Write_transactions_behind_LPA_barrier.erase(write_tr);
 			write_tr = domains[stream_id]->Write_transactions_behind_LPA_barrier.find(lpa);
+		}
+		if (waiting.size() > 0) {
+			dispatch_translated_transactions(waiting);
 		}
 	}
 
@@ -1981,6 +2018,13 @@ namespace SSD_Components
 		ftl->TSU->Prepare_for_transaction_submit();
 		auto program = waiting_write_list.begin();
 		while (program != waiting_write_list.end()) {
+			//Fix: while this write waited for free pages, a GC may have locked its LPA (the old copy is being moved).
+			//Remapping it now would break the GC page movement, so it waits behind the barrier like any other write.
+			if (is_lpa_locked_for_gc((*program)->Stream_id, (*program)->LPA)) {
+				manage_user_transaction_facing_barrier(*program);
+				waiting_write_list.erase(program++);
+				continue;
+			}
 			if (translate_lpa_to_ppa((*program)->Stream_id, *program)) {
 				ftl->TSU->Submit_transaction(*program);
 				if ((*program)->RelatedRead != NULL) {
@@ -2025,6 +2069,11 @@ namespace SSD_Components
 		return true;
 	}
 
+	void Address_Mapping_Unit_Page_Level::Concordia_schedule_persist(sim_time_type when, uint64_t stream_and_mvpn)
+	{
+		Simulator->Register_sim_event(when, this, (void*)(uintptr_t)stream_and_mvpn, 2);
+	}
+
 	bool Address_Mapping_Unit_Page_Level::Concordia_trim(stream_id_type stream_id, LPA_type lpa)
 	{
 		AddressMappingDomain* domain = domains[stream_id];
@@ -2044,7 +2093,8 @@ namespace SSD_Components
 		return true;
 	}
 
-	/* Concordia preconditioning: LPAs [0, occupancy * logical pages) are made valid. In each plane, the valid pages are
+	/* Concordia preconditioning: LPAs [0, occupancy * logical pages) are made valid and packed into fully valid blocks
+	 * (compacted static data, see below). Earlier description: in each plane, the valid pages are
 	 * spread uniformly over all blocks except (GC threshold + 2) free blocks, and the remaining pages of the used blocks
 	 * are invalid. This emulates an aged SSD whose free block pool is just above the GC threshold, so GC is triggered by
 	 * the replayed workload. The steady state is then reached by replaying the window trace (concordia_sim). */
@@ -2054,7 +2104,38 @@ namespace SSD_Components
 		LPA_type valid_lpas = (LPA_type)(occupancy * (double)domain->Total_logical_pages_no);
 		std::map<uint64_t, std::vector<LPA_type>> plane_lpas;
 		NVM::FlashMemory::Physical_Page_Address plane_address;
+		//The preconditioned pages stand for the Tier 2 data that the replayed trace does not touch (static data).
+		//LPAs that the trace itself writes, trims or reserves are left unmapped (CONCORDIA_TRACE = trace file): the
+		//trace brings them to their steady state. Otherwise the first replay would overwrite static pages that are
+		//scattered over all blocks (non-contiguous LPNs) and leave garbage that GC can only reclaim by moving the
+		//static data, which never happens in the real workload (there, the data of all layers is rewritten).
+		std::vector<bool> dynamic_lpa;
+		const char* dyn_trace = getenv("CONCORDIA_TRACE");
+		uint64_t dynamic_count = 0;
+		if (dyn_trace != NULL && dyn_trace[0] != 0) {
+			std::ifstream tf(dyn_trace);
+			dynamic_lpa.assign((size_t)domain->Total_logical_pages_no, false);
+			std::string line;
+			while (std::getline(tf, line)) {
+				unsigned long long t = 0, dev = 0, lba = 0, size = 0;
+				int type = -1;
+				if (sscanf(line.c_str(), "%llu %llu %llu %llu %d", &t, &dev, &lba, &size, &type) != 5 || type == 1) {
+					continue;//reads do not make an LPA dynamic
+				}
+				LPA_type first = (LPA_type)(lba / sector_no_per_page);
+				LPA_type last = (LPA_type)((lba + (size > 0 ? size : 1) - 1) / sector_no_per_page);
+				for (LPA_type l = first; l <= last && l < domain->Total_logical_pages_no; l++) {
+					if (!dynamic_lpa[(size_t)l]) {
+						dynamic_lpa[(size_t)l] = true;
+						dynamic_count++;
+					}
+				}
+			}
+		}
 		for (LPA_type lpa = 0; lpa < valid_lpas; lpa++) {
+			if (!dynamic_lpa.empty() && dynamic_lpa[(size_t)lpa]) {
+				continue;
+			}
 			allocate_plane_for_preconditioning(stream_id, lpa, plane_address);
 			uint64_t pkey = ((((uint64_t)plane_address.ChannelID * 256 + plane_address.ChipID) * 256 + plane_address.DieID) * 256) + plane_address.PlaneID;
 			plane_lpas[pkey].push_back(lpa);
@@ -2075,6 +2156,12 @@ namespace SSD_Components
 			}
 			unsigned int usable_blocks = free_blocks - reserve_blocks - 1;//-1 for the current write frontier
 			unsigned int valid_per_block = (unsigned int)((lpas.size() + usable_blocks - 1) / usable_blocks);
+			if (valid_per_block <= pages_no_per_block) {
+				//Steady state of a tiered-memory workload: most of the Tier 2 data (the other layers of the model) is
+				//static, so GC has compacted it into fully valid blocks and the spare capacity is left as free blocks.
+				//(Spreading the valid pages evenly over all blocks would model a uniformly random overwrite workload.)
+				valid_per_block = pages_no_per_block;
+			}
 			if (valid_per_block > pages_no_per_block) {
 				PRINT_ERROR("Concordia preconditioning: occupancy is too high for the physical capacity (" << valid_per_block << " valid pages per block needed)")
 			}
@@ -2102,6 +2189,6 @@ namespace SSD_Components
 			}
 		}
 		PRINT_MESSAGE("Concordia preconditioning: stream " << stream_id << " valid pages=" << total_valid << " invalid pages=" << total_invalid
-			<< " (occupancy " << occupancy << ")")
+			<< " (occupancy " << occupancy << ", " << dynamic_count << " LPAs left to the trace)")
 	}
 }

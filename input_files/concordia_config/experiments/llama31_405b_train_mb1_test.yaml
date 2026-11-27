@@ -1,0 +1,38 @@
+# Llama 3.1 405B training, Tier 1 = 12.5% of the off-chip memory capacity (Section 4 default)
+name: llama31_405b_train_mb1_test
+system: system/tpu8t_train.yaml
+model: models/llama3.1_405b.yaml
+workload: workloads/llama31_train_mb1_test.yaml
+
+tier1_ratio: 0.125
+phases: [train]
+archs: [hbm_only, baseline, baseline_contig, utd, ideal, concordia_nc, concordia]
+seed: 1
+
+simulation:
+  layers_simulated: 16
+  placement_unit_kb: 2048
+  hide_output_write_cost: true
+
+scalesim:
+  backend: auto
+  max_operand_elements: 2000000
+
+placement:
+  policy: belady
+  access_mode: promote_on_access
+  lookahead_ops: 4
+  shadow_copy: none
+  staging_layers: 0            # Tier 1 is smaller than the working set of one layer: no staging area
+
+concordia:
+  hotness_threshold: 5         # hot data = accessed more than 5 times within a layer (Section 2.3)
+  upper_bound_margin_units: 0
+  hot_region_max_fraction: 0.8 # share of the Tier 2 LPN space of the hot data region (hot data dominates training)
+
+mqsim:
+  modes: [full, ideal, nogc]
+  max_occupancy: 0.75          # static data + data written by the trace (the simulated SSD is only 47 GB)
+  parallel: 16
+  timeout_s: null
+  steady_state: {window: 5, tolerance: 0.05, report_runs: 5, max_replays: 15}

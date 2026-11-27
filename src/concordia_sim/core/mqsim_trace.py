@@ -29,6 +29,8 @@ class TimedCmd:
     cause: str
     op: int
     nbytes: float
+    access_op: int = 0   # op that needs the data (promotion) / the freed Tier 1 space (demotion)
+    issue_rel: int = 0   # unclamped issue op (negative = issued in the previous window)
 
 
 class TraceBuilder:
@@ -47,9 +49,19 @@ class TraceBuilder:
         return max(1, math.ceil(self.aspace.blocks[b].nbytes / self.unit_bytes))
 
     # ------------------------------------------------------------------
-    def build(self, events, initial_location, timeline):
-        """events: T2Event list (copies 0 and 1). Returns list of TimedCmd for the steady-state window."""
+    def build(self, events, initial_location, timeline, op_window=None):
+        """events: T2Event list (copies 0 and 1). Returns list of TimedCmd for the steady-state window.
+
+        op_window: reservation window of every op (training: one per layer and pass). None = the whole trace
+        window is one reservation window (inference: one prefill request / decode step).
+        """
         pol = self.policy
+        sub_of = (lambda op: op_window[op]) if op_window else (lambda op: 0)
+        n_sub = (max(op_window) + 1) if op_window else 1
+        sub_start = {}
+        for i in range(len(timeline)):
+            sub_start.setdefault(sub_of(i), timeline[i][0])
+        pol.set_subwindows(sub_of, n_sub)
         blocks = self.aspace.blocks
         lpn = {}
         for b, loc in enumerate(initial_location):
@@ -74,19 +86,35 @@ class TraceBuilder:
 
         # ---- steady-state window ----
         cmds = []
-        for c in pol.begin_window():
-            cmds.append(TimedCmd(0.0, c.kind, c.units, c.flags, True, c.cause, 0, 0.0))
+        cur_sub = -1
+
+        def enter_sub(target):
+            nonlocal cur_sub
+            while cur_sub < target:   # reservation at the beginning of every reservation window
+                cur_sub += 1
+                for c in pol.begin_window(cur_sub):
+                    cmds.append(TimedCmd(sub_start.get(cur_sub, 0.0), c.kind, c.units, c.flags, True, c.cause, 0, 0.0))
+
+        enter_sub(0)
         ev1_sorted = sorted(enumerate(ev1), key=lambda x: (x[1].op, x[0]))
         # pass A: allocate LPNs of all demotion writes of the window
         demote_lpn = {}            # event index -> (units, flags)
         last_demote_units = {}     # block -> units of its last demotion in this window
         first_demote_pos = {}
+        mapped = set(lpn)          # blocks that have Tier 2 LPNs at this point of the window
         for pos, (k, e) in enumerate(ev1_sorted):
-            if e.kind == "write" and (e.cause == "demotion" or e.block not in lpn and e.block not in last_demote_units):
+            enter_sub(sub_of(e.op))
+            if e.kind == "write" and (e.cause == "demotion" or e.block not in lpn and e.block not in last_demote_units
+                                      or e.block in last_demote_units and e.block not in mapped):
+                # demotion, or a direct write to a block without a Tier 2 location (never written, or released
+                # by a promotion earlier in this window)
                 units, flags = pol.alloc_write(e.block, e.hot, self.block_units(e.block))
                 demote_lpn[k] = (units, flags)
                 last_demote_units[e.block] = units
                 first_demote_pos.setdefault(e.block, pos)
+                mapped.add(e.block)
+            elif e.kind == "trim":
+                mapped.discard(e.block)
         # spread the events of an op uniformly over its (stall-free) execution interval
         per_op_count, per_op_seen = {}, {}
         for _, e in ev1_sorted:
@@ -95,8 +123,12 @@ class TraceBuilder:
         written_in_window = set()
         cur = {}  # block -> current units within the window
         released = set()
+        sub_b = 0
         for pos, (k, e) in enumerate(ev1_sorted):
             b = e.block
+            if sub_of(e.op) != sub_b:   # a new reservation window: the earlier writes are tracked by now
+                sub_b = sub_of(e.op)
+                written_in_window = set()
             if b in cur:
                 units = cur[b]
             elif b in last_demote_units and first_demote_pos[b] >= pos:
@@ -112,16 +144,17 @@ class TraceBuilder:
                     units, flags = demote_lpn[k]
                     cur[b] = units
                     written_in_window.add(b)
-                    cmds.append(TimedCmd(t, "W", units, flags, e.hot, e.cause, e.op, e.nbytes))
+                    cmds.append(TimedCmd(t, "W", units, flags, e.hot, e.cause, e.op, e.nbytes, e.access_op, e.issue_rel))
                 else:  # partial overwrite (direct write) of an existing Tier 2 block
                     n = min(len(units), max(1, math.ceil(e.nbytes / self.unit_bytes)))
-                    cmds.append(TimedCmd(t, "W", units[:n], pol.overwrite_flags(b, e.hot), e.hot, e.cause, e.op, e.nbytes))
+                    cmds.append(TimedCmd(t, "W", units[:n], pol.overwrite_flags(b, e.hot), e.hot, e.cause, e.op, e.nbytes,
+                                         e.access_op, e.issue_rel))
             elif e.kind == "read":
                 if units is None:
                     continue
                 n = min(len(units), max(1, math.ceil(e.nbytes / self.unit_bytes)))
                 flags = pol.read_flags(b, e.hot, b in written_in_window)
-                cmds.append(TimedCmd(t, "R", units[:n], flags, e.hot, e.cause, e.op, e.nbytes))
+                cmds.append(TimedCmd(t, "R", units[:n], flags, e.hot, e.cause, e.op, e.nbytes, e.access_op, e.issue_rel))
             elif e.kind == "trim":
                 if units is None:
                     continue

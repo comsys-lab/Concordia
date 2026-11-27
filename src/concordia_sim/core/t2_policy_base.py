@@ -46,8 +46,13 @@ class Tier2Policy:
     def observe_first_window(self, events_copy0, blocks):
         """Called with the events of the first (warm-up) window."""
 
-    def begin_window(self):
-        """Commands issued at the beginning of the steady-state window (e.g., reservations)."""
+    def set_subwindows(self, sub_of, n_sub):
+        """Reservation windows of the trace window: sub_of(op index) -> window id, n_sub windows."""
+        self.sub_of = sub_of
+        self.n_sub = n_sub
+
+    def begin_window(self, sub=0):
+        """Commands issued at the beginning of reservation window `sub` of the steady-state window."""
         return []
 
     def alloc_write(self, block, hot, nunits):

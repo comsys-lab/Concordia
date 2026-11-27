@@ -1,6 +1,7 @@
 #include "IO_Flow_Base.h"
 #include "../ssd/Host_Interface_Defs.h"
 #include "../sim/Engine.h"
+#include "../ssd/Concordia_Ext.h"
 
 namespace Host_Components
 {
@@ -115,6 +116,11 @@ IO_Flow_Base::IO_Flow_Base(const sim_object_id_type &name, uint16_t flow_id, LHA
 	{
 		log_file.close();
 		for(auto &req : waiting_requests) {
+			if (req) {
+				delete req;
+			}
+		}
+		for(auto &req : waiting_write_requests) {
 			if (req) {
 				delete req;
 			}
@@ -309,31 +315,27 @@ IO_Flow_Base::IO_Flow_Base(const sim_object_id_type &name, uint16_t flow_id, LHA
 			STAT_transferred_bytes_write += request->LBA_count * SECTOR_SIZE_IN_BYTE;
 		}
 
+		if (request->Type == Host_IO_Request_Type::READ) {
+			if (nvme_inflight_reads > 0) nvme_inflight_reads--;
+		} else {
+			if (nvme_inflight_writes > 0) nvme_inflight_writes--;
+		}
 		delete request;
 
 		nvme_queue_pair.Submission_queue_head = cqe->SQ_Head;
 		
 		//MQSim always assumes that the request is processed correctly, so no need to check cqe->SF_P
 
-		//If the submission queue is not full anymore, then enqueue waiting requests
-		while(waiting_requests.size() > 0) {
-			if (!NVME_SQ_FULL(nvme_queue_pair) && available_command_ids.size() > 0) {
-				Host_IO_Request* new_req = waiting_requests.front();
-				waiting_requests.pop_front();
-				if (nvme_software_request_queue[*available_command_ids.begin()] != NULL) {
-					PRINT_ERROR("Unexpteced situation in IO_Flow_Base! Overwriting a waiting I/O request in the queue!")
-				} else {
-					new_req->IO_queue_info = *available_command_ids.begin();
-					nvme_software_request_queue[*available_command_ids.begin()] = new_req;
-					available_command_ids.erase(available_command_ids.begin());
-					request_queue_in_memory[nvme_queue_pair.Submission_queue_tail] = new_req;
-					NVME_UPDATE_SQ_TAIL(nvme_queue_pair);
-				}
-				new_req->Enqueue_time = Simulator->Time();
-				pcie_root_complex->Write_to_device(nvme_queue_pair.Submission_tail_register_address_on_device, nvme_queue_pair.Submission_queue_tail);//Based on NVMe protocol definition, the updated tail pointer should be informed to the device
-			} else {
-				break;
-			}
+		//If the submission queue is not full anymore, then enqueue waiting requests (reads first: separate queues)
+		while (waiting_requests.size() > 0 && nvme_can_enqueue(waiting_requests.front())) {
+			Host_IO_Request* new_req = waiting_requests.front();
+			waiting_requests.pop_front();
+			nvme_enqueue(new_req);
+		}
+		while (waiting_write_requests.size() > 0 && nvme_can_enqueue(waiting_write_requests.front())) {
+			Host_IO_Request* new_req = waiting_write_requests.front();
+			waiting_write_requests.pop_front();
+			nvme_enqueue(new_req);
 		}
 
 		delete cqe;
@@ -408,20 +410,14 @@ IO_Flow_Base::IO_Flow_Base(const sim_object_id_type &name, uint16_t flow_id, LHA
 		switch (SSD_device_type) {
 			case HostInterface_Types::NVME:
 				//If either of software or hardware queue is full
-				if (NVME_SQ_FULL(nvme_queue_pair) || available_command_ids.size() == 0) {
-					waiting_requests.push_back(request);
-				} else {
-					if (nvme_software_request_queue[*available_command_ids.begin()] != NULL) {
-						PRINT_ERROR("Unexpteced situation in IO_Flow_Base! Overwriting an unhandled I/O request in the queue!")
+				if (!nvme_can_enqueue(request)) {
+					if (SSD_Components::Concordia_Ext::Active() && request->Type != Host_IO_Request_Type::READ) {
+						waiting_write_requests.push_back(request);
 					} else {
-						request->IO_queue_info = *available_command_ids.begin();
-						nvme_software_request_queue[*available_command_ids.begin()] = request;
-						available_command_ids.erase(available_command_ids.begin());
-						request_queue_in_memory[nvme_queue_pair.Submission_queue_tail] = request;
-						NVME_UPDATE_SQ_TAIL(nvme_queue_pair);
+						waiting_requests.push_back(request);
 					}
-					request->Enqueue_time = Simulator->Time();
-					pcie_root_complex->Write_to_device(nvme_queue_pair.Submission_tail_register_address_on_device, nvme_queue_pair.Submission_queue_tail);//Based on NVMe protocol definition, the updated tail pointer should be informed to the device
+				} else {
+					nvme_enqueue(request);
 				}
 				break;
 			case HostInterface_Types::SATA:
@@ -429,6 +425,41 @@ IO_Flow_Base::IO_Flow_Base(const sim_object_id_type &name, uint16_t flow_id, LHA
 				sata_hba->Submit_io_request(request);
 				break;
 		}
+	}
+
+	bool IO_Flow_Base::nvme_can_enqueue(Host_IO_Request* request)
+	{
+		if (NVME_SQ_FULL(nvme_queue_pair) || available_command_ids.size() == 0) {
+			return false;
+		}
+		if (!SSD_Components::Concordia_Ext::Active()) {
+			return true;
+		}
+		unsigned int half = nvme_queue_pair.Submission_queue_size / 2;
+		if (request->Type == Host_IO_Request_Type::READ) {
+			return nvme_inflight_reads < half;
+		}
+		return nvme_inflight_writes + 1 < half;
+	}
+
+	void IO_Flow_Base::nvme_enqueue(Host_IO_Request* request)
+	{
+		if (nvme_software_request_queue[*available_command_ids.begin()] != NULL) {
+			PRINT_ERROR("Unexpteced situation in IO_Flow_Base! Overwriting an unhandled I/O request in the queue!")
+		} else {
+			request->IO_queue_info = *available_command_ids.begin();
+			nvme_software_request_queue[*available_command_ids.begin()] = request;
+			available_command_ids.erase(available_command_ids.begin());
+			request_queue_in_memory[nvme_queue_pair.Submission_queue_tail] = request;
+			NVME_UPDATE_SQ_TAIL(nvme_queue_pair);
+		}
+		if (request->Type == Host_IO_Request_Type::READ) {
+			nvme_inflight_reads++;
+		} else {
+			nvme_inflight_writes++;
+		}
+		request->Enqueue_time = Simulator->Time();
+		pcie_root_complex->Write_to_device(nvme_queue_pair.Submission_tail_register_address_on_device, nvme_queue_pair.Submission_queue_tail);//Based on NVMe protocol definition, the updated tail pointer should be informed to the device
 	}
 
 	void IO_Flow_Base::NVMe_update_and_submit_completion_queue_tail()

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <stdexcept>
 #include "../nvm_chip/NVM_Types.h"
 #include "Data_Cache_Manager_Flash_Advanced.h"
@@ -281,6 +282,7 @@ namespace SSD_Components
 		}
 
 		while (it != user_request->Transaction_list.end() 
+			&& concordia_unpersisted_sectors < concordia_unpersisted_limit() //Concordia: pages waiting for their mapping fill the DRAM buffer
 			&& (back_pressure_buffer_depth[queue_id] + cache_eviction_read_size_in_sectors + flash_written_back_write_size_in_sectors) < back_pressure_buffer_max_depth) {
 			NVM_Transaction_Flash_WR* tr = (NVM_Transaction_Flash_WR*)(*it);
 			//If the logical address already exists in the cache
@@ -454,8 +456,13 @@ namespace SSD_Components
 				case Caching_Mode::WRITE_CACHE:
 				case Caching_Mode::WRITE_READ_CACHE:
 				{
-					//Concordia: the buffer slot is released only after the mapping of the flushed page is persisted
+					//Concordia: the data program is done, so the destage window slot is free for the next page. The page
+					//itself stays in the DRAM buffer until its mapping is persisted (released by finish_buffered_write
+					//when the translation page program completes); the DRAM buffer capacity bounds these pages.
 					if (Concordia_Ext::Defer_write_completion(transaction)) {
+						unsigned int sectors = transaction->Data_and_metadata_size_in_byte / SECTOR_SIZE_IN_BYTE + (transaction->Data_and_metadata_size_in_byte % SECTOR_SIZE_IN_BYTE == 0 ? 0 : 1);
+						concordia_unpersisted_sectors += sectors;
+						release_destage_window(transaction->Stream_id, sectors);
 						break;
 					}
 					Concordia_Deferred_Write w;
@@ -471,38 +478,70 @@ namespace SSD_Components
 		}
 	}
 
+	uint64_t Data_Cache_Manager_Flash_Advanced::concordia_unpersisted_sectors = 0;
+
+	//Pages that are programmed but wait for their mapping to be persisted: bounded by the DRAM buffer and, if set,
+	//by Mapping_Persist_Window
+	uint64_t Data_Cache_Manager_Flash_Advanced::concordia_unpersisted_limit()
+	{
+		uint64_t limit = (uint64_t)capacity_in_pages * sector_no_per_page;
+		if (Concordia_Ext::Mapping_Persist_Window > 0) {
+			limit = std::min(limit, (uint64_t)Concordia_Ext::Mapping_Persist_Window * sector_no_per_page);
+		}
+		return limit;
+	}
+
+	//Free `sectors` of the destage window (pages in flight to the flash) and admit waiting writes
+	void Data_Cache_Manager_Flash_Advanced::release_destage_window(stream_id_type stream_id, unsigned int sectors)
+	{
+		Data_Cache_Manager_Flash_Advanced* me = (Data_Cache_Manager_Flash_Advanced*)_my_instance;
+		int sharing_id = stream_id;
+		if (me->shared_dram_request_queue) {
+			sharing_id = 0;
+		}
+		if (me->back_pressure_buffer_depth[sharing_id] >= sectors) {
+			me->back_pressure_buffer_depth[sharing_id] -= sectors;
+		} else {
+			me->back_pressure_buffer_depth[sharing_id] = 0;
+		}
+		auto user_request = me->waiting_user_requests_queue_for_dram_free_slot[sharing_id].begin();
+		while (user_request != me->waiting_user_requests_queue_for_dram_free_slot[sharing_id].end())
+		{
+			me->write_to_destage_buffer(*user_request);
+			if ((*user_request)->Transaction_list.size() == 0) {
+				me->waiting_user_requests_queue_for_dram_free_slot[sharing_id].erase(user_request++);
+			} else {
+				user_request++;
+			}
+			//The traffic load on the backend is high and the waiting requests cannot be serviced
+			if (me->back_pressure_buffer_depth[sharing_id] > me->back_pressure_buffer_max_depth
+				|| concordia_unpersisted_sectors >= me->concordia_unpersisted_limit()) {
+				break;
+			}
+		}
+	}
+
 	void Data_Cache_Manager_Flash_Advanced::finish_buffered_write(const Concordia_Deferred_Write& w)
 	{
 		{
 			{
 				{
-					int sharing_id = w.Stream_id;
-					if (((Data_Cache_Manager_Flash_Advanced*)_my_instance)->shared_dram_request_queue) {
-						sharing_id = 0;
-					}
-					((Data_Cache_Manager_Flash_Advanced*)_my_instance)->back_pressure_buffer_depth[sharing_id] -= w.Size_in_byte / SECTOR_SIZE_IN_BYTE + (w.Size_in_byte % SECTOR_SIZE_IN_BYTE == 0 ? 0 : 1);
-
-					if (((Data_Cache_Manager_Flash_Advanced*)_my_instance)->per_stream_cache[w.Stream_id]->Exists(w.Stream_id, w.LPA)) {
-						Data_Cache_Slot_Type slot = ((Data_Cache_Manager_Flash_Advanced*)_my_instance)->per_stream_cache[w.Stream_id]->Get_slot(w.Stream_id, w.LPA);
+					Data_Cache_Manager_Flash_Advanced* me = (Data_Cache_Manager_Flash_Advanced*)_my_instance;
+					unsigned int sectors = w.Size_in_byte / SECTOR_SIZE_IN_BYTE + (w.Size_in_byte % SECTOR_SIZE_IN_BYTE == 0 ? 0 : 1);
+					if (me->per_stream_cache[w.Stream_id]->Exists(w.Stream_id, w.LPA)) {
+						Data_Cache_Slot_Type slot = me->per_stream_cache[w.Stream_id]->Get_slot(w.Stream_id, w.LPA);
 						sim_time_type timestamp = slot.Timestamp;
 						if (w.DataTimeStamp >= timestamp) {
-							((Data_Cache_Manager_Flash_Advanced*)_my_instance)->per_stream_cache[w.Stream_id]->Remove_slot(w.Stream_id, w.LPA);
+							me->per_stream_cache[w.Stream_id]->Remove_slot(w.Stream_id, w.LPA);
 						}
 					}
-					
-					auto user_request = ((Data_Cache_Manager_Flash_Advanced*)_my_instance)->waiting_user_requests_queue_for_dram_free_slot[sharing_id].begin();
-					while (user_request != ((Data_Cache_Manager_Flash_Advanced*)_my_instance)->waiting_user_requests_queue_for_dram_free_slot[sharing_id].end())
-					{
-						((Data_Cache_Manager_Flash_Advanced*)_my_instance)->write_to_destage_buffer(*user_request);
-						if ((*user_request)->Transaction_list.size() == 0) {
-							((Data_Cache_Manager_Flash_Advanced*)_my_instance)->waiting_user_requests_queue_for_dram_free_slot[sharing_id].erase(user_request++);
-						} else {
-							user_request++;
-						}
-						//The traffic load on the backend is high and the waiting requests cannot be serviced
-						if (((Data_Cache_Manager_Flash_Advanced*)_my_instance)->back_pressure_buffer_depth[sharing_id] > ((Data_Cache_Manager_Flash_Advanced*)_my_instance)->back_pressure_buffer_max_depth) {
-							break;
-						}
+					if (w.Needed_gen > 0) {
+						//deferred release: the mapping of the page is now persisted (its destage window slot was freed
+						//when the data program completed)
+						concordia_unpersisted_sectors = (concordia_unpersisted_sectors >= sectors) ? concordia_unpersisted_sectors - sectors : 0;
+						release_destage_window(w.Stream_id, 0);
+					} else {
+						release_destage_window(w.Stream_id, sectors);
 					}
 
 					/*if (_my_instance->back_pressure_buffer_depth[sharing_id] < _my_instance->back_pressure_buffer_max_depth)//The traffic load on the backend is low and the waiting requests can be serviced

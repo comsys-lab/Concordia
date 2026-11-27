@@ -8,11 +8,12 @@
   `window` replay execution times are within `tolerance` of their mean; the following `report_runs` replays are
   averaged (Section 4.1).
 
-Effective bandwidth (both are reported, Q15):
+Effective bandwidth (all are reported, Q15):
   accumulated : transferred bytes / sum of request latencies (paper's definition, used for Section 2/4
                 comparisons)
+  busy        : transferred bytes / time during which at least one read (write) request is outstanding
+                (used to compute memory stalls; idle time between bursts is not counted)
   span        : transferred bytes / (last completion - first arrival) of reads (writes) in a replay
-                (used to compute memory stalls)
 """
 import csv
 import json
@@ -51,26 +52,56 @@ def ssd_geometry(template_xml):
     return g
 
 
-def make_ssd_config(exp, mode, logical_bytes_per_ssd, out_path, cache_scale=1.0):
+def host_ftl_scale(exp):
+    """UTD (FlatFlash): the FTL runs on the host CPU and serves all SSDs of the host.
+
+    system YAML `memory.tier2.host_ftl: {enabled, host_cores, accelerators_per_host}`. All accelerators of a host
+    run the same workload and issue their Tier 2 bursts at the same time, so the `host_cores` FTL threads are
+    shared by accelerators x SSDs-per-accelerator SSDs. The simulated SSD keeps the FTL_Core_Count servers of the
+    device model, whose service time is scaled by (SSDs of the host x FTL_Core_Count) / host_cores, i.e. the SSD
+    gets its share of the host FTL threads. Returns None when disabled (device-side FTL cost is used)."""
+    cfg = exp.tier2.get("host_ftl") or {}
+    if not cfg.get("enabled"):
+        return None
+    tmpl_path = os.path.join(INPUT_DIR, "mqsim_config", exp.tier2["mqsim_config"])
+    with open(tmpl_path) as f:
+        device_cores = int(_xml_get(f.read(), "FTL_Core_Count"))
+    acc = min(int(exp.workload.get("accelerator_chips", 1)), int(cfg.get("accelerators_per_host", 8)))
+    ssds = acc * int(exp.tier2["ssd_per_chip"])
+    return ssds * device_cores / float(cfg["host_cores"])
+
+
+def make_ssd_config(exp, mode, logical_bytes_per_ssd, out_path, cache_scale=1.0, device_params=None,
+                    extra_blocks=0):
     tmpl_path = os.path.join(INPUT_DIR, "mqsim_config", exp.tier2["mqsim_config"])
     with open(tmpl_path) as f:
         xml = f.read()
+    overrides = exp.exp.get("mqsim", {}).get("device_overrides") or {}
+    for k, v in overrides.items():  # before the geometry is read (overrides may change the geometry)
+        xml = _xml_set(xml, k, v)
+    for k, v in (device_params or {}).items():   # parameters of this run only (e.g. the host-side FTL of UTD)
+        if _xml_get(xml, k) is None:
+            xml = xml.replace("<FTL_Mode>", f"<{k}>{v}</{k}>\n\t\t<FTL_Mode>", 1)
+        else:
+            xml = _xml_set(xml, k, v)
     g = ssd_geometry(xml)
     phys = logical_bytes_per_ssd / (1.0 - g["Overprovisioning_Ratio"])
     block_bytes = g["Page_No_Per_Block"] * g["Page_Capacity"]
-    blocks = max(16, math.ceil(phys / (g["planes"] * block_bytes)))
+    needed = math.ceil(phys / (g["planes"] * block_bytes))
+    # extra_blocks: MQSim keeps a fixed number of free blocks per plane (GC threshold, write frontier, translation
+    # blocks). For a small Tier 2 share this reserve can leave no room for the preconditioned data; run_window then
+    # adds blocks until the same amount of data fits (see run_window).
+    blocks = max(16, needed) + extra_blocks
     xml = _xml_set(xml, "Block_No_Per_Plane", blocks)
     if cache_scale != 1.0:
         cache = int(_xml_get(xml, "Data_Cache_Capacity"))
         xml = _xml_set(xml, "Data_Cache_Capacity", max(4 * 1024 * 1024, int(cache * cache_scale)))
     for k, v in MODES[mode].items():
         xml = _xml_set(xml, k, v)
-    for k, v in (exp.exp.get("mqsim", {}).get("device_overrides") or {}).items():
-        xml = _xml_set(xml, k, v)
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w") as f:
         f.write(xml)
-    return {"blocks_per_plane": blocks, "physical_bytes": blocks * g["planes"] * block_bytes, **g}
+    return {"blocks_per_plane": blocks, "blocks_needed": needed, "physical_bytes": blocks * g["planes"] * block_bytes, **g}
 
 
 def make_workload(trace_path, occupancy_pct, replays, out_path, geometry):
@@ -108,14 +139,21 @@ def mqsim_binary():
     return b
 
 
-def run_mqsim(ssd_xml, wl_xml, trace_path, log_path, timeout=None):
+def run_mqsim(ssd_xml, wl_xml, trace_path, log_path, timeout=None, exclude_trace_lpns=True):
+    env = dict(os.environ)
+    # preconditioning leaves the LPNs that the trace writes / trims / reserves unmapped (see Concordia_precondition)
+    env["CONCORDIA_TRACE"] = trace_path if exclude_trace_lpns else ""
     with open(log_path, "w") as log:
-        p = subprocess.run([mqsim_binary(), "-i", ssd_xml, "-w", wl_xml], stdin=subprocess.DEVNULL,
+        p = subprocess.run([mqsim_binary(), "-i", ssd_xml, "-w", wl_xml], stdin=subprocess.DEVNULL, env=env,
                            stdout=log, stderr=subprocess.STDOUT, timeout=timeout, cwd=os.path.dirname(ssd_xml))
-    if p.returncode != 0:
-        raise RuntimeError(f"MQSim failed ({p.returncode}); see {log_path}")
-    with open(log_path) as f:
+    with open(log_path, errors="replace") as f:
         txt = f.read()
+    # MQSim can crash in its destructors when the replay stops with requests still queued (it deletes the
+    # pending requests twice). By then every result file is written, so a run that was killed by a signal
+    # after the result summary is accepted.
+    done = "Writing results to output file" in txt and "total requests serviced" in txt
+    if p.returncode != 0 and not (p.returncode < 0 and done):
+        raise RuntimeError(f"MQSim failed ({p.returncode}); see {log_path}")
     if "ERROR" in txt:
         raise RuntimeError(f"MQSim reported an error; see {log_path}")
     replays = []
@@ -137,6 +175,9 @@ def replay_metrics(r):
         # bytes per ns == GB/s
         "read_bw_span": r["read_bytes"] / rd_span if rd_span > 0 else None,
         "write_bw_span": r["write_bytes"] / wr_span if wr_span > 0 else None,
+        # busy: bytes / time during which at least one read (write) request is outstanding
+        "read_bw_busy": r["read_bytes"] / r["read_busy_ns"] if r.get("read_busy_ns", 0) > 0 else None,
+        "write_bw_busy": r["write_bytes"] / r["write_busy_ns"] if r.get("write_busy_ns", 0) > 0 else None,
         "read_bw_accum": r["read_bytes"] / r["sum_read_device_ns"] if r["sum_read_device_ns"] > 0 else None,
         "write_bw_accum": r["write_bytes"] / r["sum_write_device_ns"] if r["sum_write_device_ns"] > 0 else None,
         "avg_read_latency_us": r["sum_read_device_ns"] / r["read_requests"] / 1e3 if r["read_requests"] else None,
@@ -172,7 +213,7 @@ def summarize(replays, n_ssd, ss_cfg):
 
     out = {"replays_total": len(replays), "replays_used": idx, "steady_state_reached": converged,
            "exec_ns_per_ssd": avg("exec_ns")}
-    for k in ["read_bw_span", "write_bw_span", "read_bw_accum", "write_bw_accum"]:
+    for k in ["read_bw_busy", "write_bw_busy", "read_bw_span", "write_bw_span", "read_bw_accum", "write_bw_accum"]:
         v = avg(k)
         out[k + "_gbps_per_ssd"] = v
         out[k + "_gbps_chip"] = v * n_ssd if v is not None else None
@@ -182,7 +223,7 @@ def summarize(replays, n_ssd, ss_cfg):
 
 
 def run_window(exp, trace_path, mode, logical_bytes_per_ssd, occupancy, write_bytes_per_replay, work_dir,
-               timeout=None, cache_scale=1.0):
+               timeout=None, cache_scale=1.0, device_params=None):
     """Run MQSim for one (trace, mode). Returns the summary dict."""
     mq = exp.exp.get("mqsim", {})
     ss = mq.get("steady_state", {})
@@ -193,24 +234,47 @@ def run_window(exp, trace_path, mode, logical_bytes_per_ssd, occupancy, write_by
         os.remove(run_trace)
     os.symlink(os.path.abspath(trace_path), run_trace)
     ssd_xml = os.path.join(work_dir, f"{tag}.{mode}.ssd.xml")
-    geo = make_ssd_config(exp, mode, logical_bytes_per_ssd, ssd_xml, cache_scale)
+    log = os.path.join(work_dir, f"{tag}.{mode}.log")
+    for extra in range(0, 65):
+        try:
+            return _run_window_once(exp, mode, logical_bytes_per_ssd, occupancy, write_bytes_per_replay, work_dir,
+                                    timeout, cache_scale, device_params, tag, run_trace, ssd_xml, log, extra)
+        except RuntimeError:
+            with open(log, errors="replace") as f:
+                too_full = "occupancy is too high for the physical capacity" in f.read()[-4000:]
+            if not too_full or extra == 64:
+                raise
+    raise AssertionError
+
+
+def _run_window_once(exp, mode, logical_bytes_per_ssd, occupancy, write_bytes_per_replay, work_dir, timeout,
+                     cache_scale, device_params, tag, run_trace, ssd_xml, log, extra_blocks):
+    mq = exp.exp.get("mqsim", {})
+    ss = mq.get("steady_state", {})
+    geo = make_ssd_config(exp, mode, logical_bytes_per_ssd, ssd_xml, cache_scale, device_params, extra_blocks)
     replays = int(ss.get("max_replays", 30))
     occ = occupancy * 100
+    if geo["blocks_per_plane"] > geo["blocks_needed"]:
+        # the SSD is larger than requested (minimum geometry or extra blocks, see make_ssd_config): precondition
+        # the same amount of data rather than the same fraction of the enlarged SSD
+        occ *= geo["blocks_needed"] / geo["blocks_per_plane"]
     if mode == "nogc":
         # fresh SSD without GC: limit the replays so that the written data fits in the physical capacity
-        free = 0.8 * geo["physical_bytes"]
+        # (translation page writes can add up to about one flash write per user write)
+        free = 0.4 * geo["physical_bytes"]
         cap = int(free // max(write_bytes_per_replay, 1))
         replays = max(2, min(replays, cap, int(ss.get("window", 5)) + int(ss.get("report_runs", 5))))
         occ = 0
     wl_xml = os.path.join(work_dir, f"{tag}.{mode}.workload.xml")
     make_workload(run_trace, occ, replays, wl_xml, geo)
-    log = os.path.join(work_dir, f"{tag}.{mode}.log")
-    reps, ftl = run_mqsim(ssd_xml, wl_xml, run_trace, log, timeout)
+    reps, ftl = run_mqsim(ssd_xml, wl_xml, run_trace, log, timeout,
+                          bool(mq.get("precondition_exclude_trace_lpns", True)))
     if mode == "nogc":
         ss = dict(ss)
         ss["window"] = min(int(ss.get("window", 5)), max(1, len(reps) - 1))
     s = summarize(reps, int(exp.tier2["ssd_per_chip"]), ss)
     s["mode"] = mode
+    s["device_params"] = dict(device_params or {})
     s["ftl"] = ftl
     s["ssd_blocks_per_plane"] = geo["blocks_per_plane"]
     s["replay_csv"] = run_trace + ".replay.csv"

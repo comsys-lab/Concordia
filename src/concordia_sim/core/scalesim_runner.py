@@ -125,8 +125,11 @@ class ScaleSimRunner:
         os.makedirs(os.path.dirname(self.cache_path), exist_ok=True)
         self.cache = {}
         if os.path.exists(self.cache_path):
-            with open(self.cache_path) as f:
-                self.cache = json.load(f)
+            try:
+                with open(self.cache_path) as f:
+                    self.cache = json.load(f)
+            except ValueError:   # being rewritten by a concurrent run
+                self.cache = {}
         self.work_dir = os.path.join(OUTPUT_DIR, "scalesim_results", "work")
 
     def _key(self, M, K, N, b):
@@ -169,6 +172,33 @@ class ScaleSimRunner:
                 op.operands.insert(0, _operand(op.roles["ifmap"], "r", r["ifmap"] * op.count))
                 op.operands.insert(1, _operand(op.roles["filter"], "r", r["filter"] * op.count))
                 op.operands.append(_operand(op.roles["ofmap"], "w", r["ofmap"] * op.count))
+            elif op.kind == "raw":   # training: explicit operands; cycles = sum of the listed GEMMs
+                op.compute_cycles = sum(self.gemm(m_, k_, n_, ab, ab, ab)["cycles"] * f_
+                                        for (m_, k_, n_, f_) in op.sub) * op.count * op.causal
+            elif op.kind == "multi":  # training: several GEMMs with their own operands, executed back-to-back
+                cyc = 0.0
+                ops_ = list(op.operands)
+                for g in op.sub:
+                    r = self.gemm(g["M"], g["K"], g["N"], ab, wb, ab)
+                    cyc += r["cycles"]
+                    ops_.append(_operand(g["ifmap"], "r", r["ifmap"]))
+                    ops_.append(_operand(g["filter"], "r", r["filter"]))
+                    for extra in g.get("read", ()):
+                        ops_.append(_operand(extra[0], "r", extra[1]))
+                    ops_.append(_operand(g["ofmap"], "w", r["ofmap"]))
+                op.compute_cycles = cyc
+                op.operands = _merge_operands(ops_)
+            elif op.kind == "moe":   # routed experts: one GEMM per used expert, executed back-to-back
+                cyc = if_b = of_b = 0.0
+                fil = []
+                for (m_e, k_e, n_e, wname) in op.sub:
+                    r = self.gemm(m_e, k_e, n_e, ab, wb, ab)
+                    cyc += r["cycles"]
+                    if_b += r["ifmap"]
+                    of_b += r["ofmap"]
+                    fil.append(_operand(wname, "r", r["filter"]))
+                op.compute_cycles = cyc
+                op.operands = [_operand(op.roles["ifmap"], "r", if_b)] + fil + [_operand(op.roles["ofmap"], "w", of_b)]
             else:  # fused attention: QK^T then PV per (sequence, kv head)
                 qk = self.gemm(op.M, op.K, op.N, ab, kvb, ab)
                 pv = self.gemm(op.M, op.N, op.K, ab, kvb, ab)
@@ -193,13 +223,27 @@ class ScaleSimRunner:
         topo_dir = os.path.join(INPUT_DIR, "topologies", self.exp.name)
         os.makedirs(topo_dir, exist_ok=True)
         path = os.path.join(topo_dir, f"{tag}.csv")
+        # one dense layer and (for MoE models) one MoE layer
+        kinds = {}
+        for op in window.ops:
+            kinds.setdefault(op.layer, set()).add(op.kind)
+        topo_layers = {0} | {min([l for l, k in kinds.items() if "moe" in k], default=0)}
         with open(path, "w") as f:
             f.write("Layer, M, N, K,\n")
             for op in window.ops:
-                if op.layer != 0:
+                if op.layer not in topo_layers:
                     continue
-                if op.kind == "gemm":
+                if op.kind == "multi":
+                    for i, g in enumerate(op.sub):
+                        f.write(f"{op.name}.e{i}, {g['M']}, {g['N']}, {g['K']},\n")
+                elif op.kind == "raw":
+                    for i, (m_, k_, n_, _) in enumerate(op.sub):
+                        f.write(f"{op.name}.{i}, {m_}, {n_}, {k_},\n")
+                elif op.kind == "gemm":
                     f.write(f"{op.name}, {op.M}, {op.N}, {op.K},\n")
+                elif op.kind == "moe":
+                    for i, (m_e, k_e, n_e, _) in enumerate(op.sub):
+                        f.write(f"{op.name}.e{i}, {m_e}, {n_e}, {k_e},\n")
                 else:
                     f.write(f"{op.name}.qk, {op.M}, {op.N}, {op.K},\n")
                     f.write(f"{op.name}.pv, {op.M}, {op.K}, {op.N},\n")
@@ -217,6 +261,18 @@ class ScaleSimRunner:
                 wr = sum(o.bytes for o in op.operands if o.rw == "w")
                 f.write(f"{op.name},{op.layer},{op.kind},{op.M},{op.K},{op.N},{op.count},{op.compute_cycles:.0f},{rd:.0f},{wr:.0f}\n")
         return path
+
+
+def _merge_operands(operands):
+    """Merge the operands that access the same tensor in the same direction (order of first appearance)."""
+    out = {}
+    for o in operands:
+        k = (o.tensor, o.rw, o.part)
+        if k in out:
+            out[k].bytes += o.bytes
+        else:
+            out[k] = o
+    return list(out.values())
 
 
 def _operand(tensor, rw, nbytes, part=None):

@@ -13,6 +13,7 @@ namespace SSD_Components
 	public:
 		NVM_Transaction_Flash_ER(Transaction_Source_Type source, stream_id_type streamID, const NVM::FlashMemory::Physical_Page_Address& address);
 		std::list<NVM_Transaction_Flash_WR *> Page_movement_activities;
+		unsigned int Tracked_relocations = 0;//Concordia: PPN-tracked pages relocated by this GC (host synchronization)
 	};
 }
 

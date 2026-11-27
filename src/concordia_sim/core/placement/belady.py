@@ -10,6 +10,10 @@ access_mode:
       next access fully overwrites them (dead data) are dropped without a write-back.
   direct: a Tier 2 block is promoted only if its next use is nearer than that of the Belady victim; otherwise it
       is accessed directly in Tier 2 (horizontally-tiered memory, accelerator accesses both tiers).
+shadow_copy (default read_only): read-only data (model parameters) keeps its Tier 2 copy when it is promoted, so
+      its demotion drops the Tier 1 copy without a Tier 2 write (clean eviction). Writable data (KV cache,
+      activations) is migrated exclusively: promotion releases the Tier 2 copy, demotion writes it back.
+      'none' migrates everything exclusively.
 Proactive migration: promotions (and the demotions that make room for them) are issued `lookahead_ops` ops
 before the access; a demotion is never issued before the last use of the victim.
 """
@@ -27,6 +31,9 @@ class BeladyPlacement(PlacementPolicy):
     def run(self, per_op_accesses, blocks, capacity_bytes, initial_location):
         mode = self.cfg.get("access_mode", "promote_on_access")
         L = int(self.cfg.get("lookahead_ops", 4))
+        shadow_mode = self.cfg.get("shadow_copy", "read_only")
+        shadowed = [shadow_mode == "read_only" and b.kind == "weight" and initial_location[i] == "T2"
+                    for i, b in enumerate(blocks)]
         nops = len(per_op_accesses)
         copies = 3
         nblk = len(blocks)
@@ -68,7 +75,8 @@ class BeladyPlacement(PlacementPolicy):
         used = 0.0
         events = []
         t1_bytes = [[0.0, 0.0] for _ in range(nops)]  # copy-1 [read, write]
-        stats = {"promotions": 0, "demotions": 0, "dropped": 0, "direct_reads": 0, "direct_writes": 0}
+        stats = {"promotions": 0, "demotions": 0, "dropped": 0, "clean_demotions": 0, "direct_reads": 0,
+                 "direct_writes": 0}
 
         def push(b, nu):
             version[b] += 1
@@ -80,29 +88,39 @@ class BeladyPlacement(PlacementPolicy):
                 return
             op = g_issue - copy * nops
             op = min(max(op, 0), nops - 1)
-            events.append(T2Event(copy, op, kind, b, nbytes, cause, blocks[b].hot, g_access - copy * nops))
+            events.append(T2Event(copy, op, kind, b, nbytes, cause, blocks[b].hot, g_access - copy * nops,
+                                  g_issue - copy * nops))
+
+        held = []   # heap entries of pinned blocks set aside for the rest of the current op (see release_held)
+
+        def release_held():
+            for h in held:
+                heapq.heappush(heap, h)
+            del held[:]
 
         def evict_one(pinned, g, copy):
             nonlocal used
-            held = []
             victim = None
             while heap:
                 negnu, b, ver = heapq.heappop(heap)
                 if ver != version[b] or loc[b] != "T1":
                     continue
                 if b in pinned:
+                    # the pinned set does not change within an op: keep the entry out of the heap until the op
+                    # ends instead of re-inserting it after every eviction (same victims, far fewer heap operations)
                     held.append((negnu, b, ver))
                     continue
                 victim = b
                 break
-            for h in held:
-                heapq.heappush(heap, h)
             if victim is None:
                 return None
             loc[victim] = "T2"
             used -= bsize[victim]
             resident_nu.pop(victim, None)
-            if is_dead_after(victim, g):
+            if shadowed[victim]:
+                if copy == 1:
+                    stats["clean_demotions"] += 1   # the Tier 2 copy is still valid: no write-back
+            elif is_dead_after(victim, g):
                 loc[victim] = None
                 if copy == 1:
                     stats["dropped"] += 1
@@ -115,6 +133,7 @@ class BeladyPlacement(PlacementPolicy):
             return victim
 
         def farthest_resident():
+            release_held()
             while heap:
                 negnu, b, ver = heap[0]
                 if ver != version[b] or loc[b] != "T1":
@@ -149,7 +168,8 @@ class BeladyPlacement(PlacementPolicy):
                                 else:
                                     issue = max(g - L, 0 if c == 0 else g - L)
                                     record(c, issue, "read", b, bsize[b], "promotion", g)
-                                    record(c, issue, "trim", b, 0, "release", g)
+                                    if not shadowed[b]:
+                                        record(c, issue, "trim", b, 0, "release", g)
                                     if c == 1:
                                         stats["promotions"] += 1
                             loc[b] = "T1"
@@ -168,5 +188,6 @@ class BeladyPlacement(PlacementPolicy):
                         t1_bytes[i][0 if a.rw == "r" else 1] += a.nbytes
                     last_use[b] = g
                     push(b, nu_after)
+                release_held()
         stats["t1_capacity_bytes"] = capacity_bytes
         return t1_bytes, events, stats

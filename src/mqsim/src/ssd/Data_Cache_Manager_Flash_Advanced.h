@@ -41,6 +41,9 @@ namespace SSD_Components
 		void Do_warmup(std::vector<Utils::Workload_Statistics*> workload_stats);
 	private:
 		static void finish_buffered_write(const Concordia_Deferred_Write& w);
+		static void release_destage_window(stream_id_type stream_id, unsigned int sectors);
+		uint64_t concordia_unpersisted_limit();
+		static uint64_t concordia_unpersisted_sectors;//pages programmed to flash whose mapping is not persisted yet
 		NVM_PHY_ONFI * flash_controller;
 		unsigned int capacity_in_bytes, capacity_in_pages;
 		unsigned int sector_no_per_page;

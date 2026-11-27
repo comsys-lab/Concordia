@@ -6,12 +6,14 @@ workload: workloads/llama31_infer.yaml
 
 tier1_ratio: 0.125
 phases: [prefill, decode]
-archs: [hbm_only, baseline, baseline_contig, ideal, concordia_nc, concordia]
+archs: [hbm_only, baseline, baseline_contig, utd, ideal, concordia_nc, concordia]
 seed: 1
 
 simulation:
-  layers_simulated: 4          # identical layers: simulate 4 of 126 and scale (null = all layers)
+  layers_simulated: 8          # identical layers: simulate 8 of 126 and scale (null = all layers); with fewer than 8
+                               # layers the scaled Tier 1 is smaller than one layer and the migration volume is overestimated
   placement_unit_kb: 2048      # data placement granularity (Tier 1 <-> Tier 2 migration unit)
+  hide_output_write_cost: true # off-chip write of op outputs (ofmap, attention out, KV append) is hidden
 
 scalesim:
   backend: auto                # auto | scalesim | analytical
@@ -21,6 +23,10 @@ placement:
   policy: belady               # oracle placement (Section 2.1 / Section 4 near-oracle DeepTM substitute)
   access_mode: promote_on_access   # promote_on_access | direct
   lookahead_ops: 4             # proactive promotion / demotion distance
+  shadow_copy: none            # none: every block lives in exactly one tier (promotion TRIMs the Tier 2 copy,
+                               # demotion writes it back), as in page-migration based tiering (UTD / DeepTM);
+                               # read_only: model parameters keep their Tier 2 copy (demotion needs no write-back)
+  staging_layers: 1            # Tier 1 staging area for proactive migration (in layers of data)
 
 concordia:
   hotness_threshold: 5         # Section 2.3 definition (used for the Fig. 3 analysis)
@@ -29,6 +35,6 @@ concordia:
 mqsim:
   modes: [full, ideal, nogc]   # nogc / ideal are used for the GC / FTL breakdown
   max_occupancy: 0.85          # SSD preconditioning occupancy upper bound
-  parallel: 6
+  parallel: 16
   timeout_s: null
   steady_state: {window: 5, tolerance: 0.05, report_runs: 5, max_replays: 15}

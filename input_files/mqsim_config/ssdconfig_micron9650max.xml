@@ -3,16 +3,36 @@
   Micron 9650 MAX-like SSD for the Concordia flash-based tiered memory study.
   Public values (Micron 9650 product brief): PCIe Gen6 x4 NVMe, ~28 GB/s sequential read,
   ~14 GB/s sequential write, TLC NAND, 16 KB page. Other values are representative ones.
-  - PCIe: 4 lanes x 7.0 GB/s (Gen6 64 GT/s minus protocol overhead) ~= 28 GB/s, full-duplex.
-  - Flash: 16 ch x 4 chips x 2 dies x 4 planes = 512 planes (128 dies); tR 40 us, tPROG 300 us, tBERS 3.5 ms,
-    channel 3600 MT/s (ONFI 5.x class). Measured in MQSim (16 KB requests, IDEAL FTL): random read ~23 GB/s,
-    70/30 mixed ~24 GB/s, random write ~4.5 GB/s.
+  - PCIe: 4 lanes x 7.0 GB/s (Gen6 64 GT/s minus protocol overhead) ~= 28 GB/s, full-duplex. With 4 SSDs per
+    accelerator the peak Tier 2 bandwidth is that of a PCIe 6.0 x16 link (4 x 28 = 112 GB/s per direction).
+  - NVMe: I/O queue depth 4096; reads and writes use separate submission queues (half each).
+  - Flash: 16 channels x 16 dies x 2 planes = 512 planes (256 dies). Every die is a separate MQSim chip, because
+    MQSim cannot run a read on one die and a program on another die of the same chip at the same time.
+    tR 40 us. One page command per die at a time (Multiplane_Commands = false), so the program throughput is
+    256 dies x 16 KB / tPROG; tPROG = 280 us per 16 KB page (= one 4-plane TLC program of 64 KB in ~1.1 ms,
+    ~58 MB/s per die).
+    Erase: 3.5 ms for a real 8 MB block (Section 3.7); scaled to 875 us for the 2 MB block used here so that the
+    erase time per page is preserved.
+  - DRAM buffer 1 GB (Section 3.7).
+  - Calibration (MQSim, 16 KB requests, IDEAL FTL, bytes / time with outstanding requests):
+    sequential and random read 27.7 GB/s (PCIe-bound), sequential and random write 14.6 GB/s
+    -> matches the public 28 / 14 GB/s. Concurrent read + write (1:1): 26-27 / 12.8 GB/s.
   - Block = 128 pages x 16 KB = 2 MB (larger blocks leave too few blocks per plane at the scaled capacity for
     MQSim's GC / preconditioning).
   - Block_No_Per_Plane is rewritten by concordia_sim so that the logical capacity matches the
     Tier 2 capacity per SSD (Tier 2 capacity / SSDs per accelerator).
-  - Concordia extension parameters: FTL_Mode, FTL_Lookup_Latency, FTL_Update_Latency,
-    FTL_Core_Count, Mapping_Update_On_Critical_Path, GC_Disabled (see src/mqsim/src/ssd/Concordia_Ext.h).
+  - Concordia extension parameters (see src/mqsim/src/ssd/Concordia_Ext.h): FTL_Mode, FTL_Lookup_Latency,
+    FTL_Update_Latency, FTL_Core_Count, Mapping_Update_On_Critical_Path, GC_Disabled, Lazy_Trim_Persist,
+    Multiplane_Commands, Destage_Depth_Per_Plane, Mapping_Persist_Window, Tracked_GC_Sync_Latency,
+    FTL_Processing_Scale.
+    Tracked_GC_Sync_Latency (ns per host handshake, Section 3.5): a GC that relocates PPN-tracked pages erases
+    the block only after two handshakes with the host (PTE lock before the relocation, PTE / CMD update after
+    it). 5 us stands for the "few microseconds" that Section 3.7 gives for transferring the mappings of a block.
+    FTL_Processing_Scale multiplies the FTL processing time (host-side FTL of UTD; set per run by concordia_sim).
+    Mapping_Persist_Window (pages that are programmed but still wait for their mapping to be persisted in a
+    translation page, CONVENTIONAL mode) = 2048 is calibrated against Section 2.3 of the paper for Llama 3.1
+    decode at 12.5% Tier 1: effective bandwidth vs. the ideal FTL -21% read / -39% write (paper: -25% / -43%),
+    translation page writes ~25% of the flash transactions (paper: 28%).
 -->
 <Execution_Parameter_Set>
 	<Host_Parameter_Set>
@@ -27,11 +47,11 @@
 		<Enabled_Preconditioning>true</Enabled_Preconditioning>
 		<Memory_Type>FLASH</Memory_Type>
 		<HostInterface_Type>NVME</HostInterface_Type>
-		<IO_Queue_Depth>1024</IO_Queue_Depth>
-		<Queue_Fetch_Size>512</Queue_Fetch_Size>
+		<IO_Queue_Depth>4096</IO_Queue_Depth>
+		<Queue_Fetch_Size>2048</Queue_Fetch_Size>
 		<Caching_Mechanism>ADVANCED</Caching_Mechanism>
 		<Data_Cache_Sharing_Mode>SHARED</Data_Cache_Sharing_Mode>
-		<Data_Cache_Capacity>268435456</Data_Cache_Capacity>
+		<Data_Cache_Capacity>1073741824</Data_Cache_Capacity>
 		<Data_Cache_DRAM_Row_Size>8192</Data_Cache_DRAM_Row_Size>
 		<Data_Cache_DRAM_Data_Rate>6400</Data_Cache_DRAM_Data_Rate>
 		<Data_Cache_DRAM_Data_Busrt_Size>64</Data_Cache_DRAM_Data_Busrt_Size>
@@ -48,6 +68,12 @@
 		<FTL_Core_Count>4</FTL_Core_Count>
 		<Mapping_Update_On_Critical_Path>true</Mapping_Update_On_Critical_Path>
 		<GC_Disabled>false</GC_Disabled>
+		<Lazy_Trim_Persist>true</Lazy_Trim_Persist>
+		<Tracked_GC_Sync_Latency>5000</Tracked_GC_Sync_Latency>
+		<FTL_Processing_Scale>1</FTL_Processing_Scale>
+		<Multiplane_Commands>false</Multiplane_Commands>
+		<Destage_Depth_Per_Plane>1</Destage_Depth_Per_Plane>
+		<Mapping_Persist_Window>2048</Mapping_Persist_Window>
 		<Plane_Allocation_Scheme>CWDP</Plane_Allocation_Scheme>
 		<Transaction_Scheduling_Policy>OUT_OF_ORDER</Transaction_Scheduling_Policy>
 		<Overprovisioning_Ratio>0.07</Overprovisioning_Ratio>
@@ -65,7 +91,7 @@
 		<Flash_Channel_Count>16</Flash_Channel_Count>
 		<Flash_Channel_Width>1</Flash_Channel_Width>
 		<Channel_Transfer_Rate>3600</Channel_Transfer_Rate>
-		<Chip_No_Per_Channel>4</Chip_No_Per_Channel>
+		<Chip_No_Per_Channel>16</Chip_No_Per_Channel>
 		<Flash_Comm_Protocol>NVDDR2</Flash_Comm_Protocol>
 		<Flash_Parameter_Set>
 			<Flash_Technology>TLC</Flash_Technology>
@@ -73,15 +99,15 @@
 			<Page_Read_Latency_LSB>40000</Page_Read_Latency_LSB>
 			<Page_Read_Latency_CSB>40000</Page_Read_Latency_CSB>
 			<Page_Read_Latency_MSB>40000</Page_Read_Latency_MSB>
-			<Page_Program_Latency_LSB>300000</Page_Program_Latency_LSB>
-			<Page_Program_Latency_CSB>300000</Page_Program_Latency_CSB>
-			<Page_Program_Latency_MSB>300000</Page_Program_Latency_MSB>
-			<Block_Erase_Latency>3500000</Block_Erase_Latency>
+			<Page_Program_Latency_LSB>280000</Page_Program_Latency_LSB>
+			<Page_Program_Latency_CSB>280000</Page_Program_Latency_CSB>
+			<Page_Program_Latency_MSB>280000</Page_Program_Latency_MSB>
+			<Block_Erase_Latency>875000</Block_Erase_Latency>
 			<Block_PE_Cycles_Limit>10000</Block_PE_Cycles_Limit>
 			<Suspend_Erase_Time>1000</Suspend_Erase_Time>
 			<Suspend_Program_Time>500</Suspend_Program_Time>
-			<Die_No_Per_Chip>2</Die_No_Per_Chip>
-			<Plane_No_Per_Die>4</Plane_No_Per_Die>
+			<Die_No_Per_Chip>1</Die_No_Per_Chip>
+			<Plane_No_Per_Die>2</Plane_No_Per_Die>
 			<Block_No_Per_Plane>66</Block_No_Per_Plane>
 			<Page_No_Per_Block>128</Page_No_Per_Block>
 			<Page_Capacity>16384</Page_Capacity>

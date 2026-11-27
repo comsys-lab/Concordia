@@ -60,10 +60,16 @@ namespace SSD_Components
 					default:
 						PRINT_ERROR("Unexpected situation in the GC_and_WL_Unit_Base function!")
 				}
-				if (_my_instance->block_manager->Block_has_ongoing_gc_wl(transaction->Address)) {
+				//Fix: a postponed GC/WL is started only once (its erase transaction does not exist yet)
+				if (_my_instance->block_manager->Block_has_ongoing_gc_wl(transaction->Address)
+					&& pbke->Blocks[transaction->Address.BlockID].Erase_transaction == NULL) {
 					if (_my_instance->block_manager->Can_execute_gc_wl(transaction->Address)) {
 						NVM::FlashMemory::Physical_Page_Address gc_wl_candidate_address(transaction->Address);
 						Block_Pool_Slot_Type* block = &pbke->Blocks[transaction->Address.BlockID];
+						//Fix: the pages whose program was still in flight when the GC was postponed were skipped by the
+						//first barrier call (no metadata yet). They are valid and will be moved now, so they must be
+						//locked too; otherwise a user write could remap them while the GC read is in flight.
+						_my_instance->address_mapping_unit->Set_barrier_for_accessing_physical_block(gc_wl_candidate_address);
 						Stats::Total_gc_executions++;
 						_my_instance->tsu->Prepare_for_transaction_submit();
 						NVM_Transaction_Flash_ER* gc_wl_erase_tr = new NVM_Transaction_Flash_ER(Transaction_Source_Type::GC_WL, block->Stream_id, gc_wl_candidate_address);
@@ -97,6 +103,9 @@ namespace SSD_Components
 							}
 						}
 						block->Erase_transaction = gc_wl_erase_tr;
+						//Fix: the erase of a postponed GC/WL was never submitted, so the GC never finished and kept its
+						//Ongoing_erase_operations slot; once all slots leaked, the plane ran out of free blocks (deadlock)
+						_my_instance->tsu->Submit_transaction(gc_wl_erase_tr);
 						_my_instance->tsu->Schedule();
 					}
 				}
@@ -122,7 +131,7 @@ namespace SSD_Components
 						_my_instance->tsu->Submit_transaction(((NVM_Transaction_Flash_RD*)transaction)->RelatedWrite);
 						_my_instance->tsu->Schedule();
 					} else {
-						PRINT_ERROR("Inconsistency found when moving a page for GC/WL!")
+						PRINT_ERROR("Inconsistency found when moving a page for GC/WL! (mapping page, mvpn=" << transaction->LPA << " mppn=" << mppa << " expected=" << transaction->PPA << ")")
 					}
 				} else {
 					_my_instance->address_mapping_unit->Get_data_mapping_info_for_gc(transaction->Stream_id, transaction->LPA, ppa, page_status_bitmap);
@@ -137,7 +146,7 @@ namespace SSD_Components
 						_my_instance->tsu->Submit_transaction(((NVM_Transaction_Flash_RD*)transaction)->RelatedWrite);
 						_my_instance->tsu->Schedule();
 					} else {
-						PRINT_ERROR("Inconsistency found when moving a page for GC/WL!")
+						PRINT_ERROR("Inconsistency found when moving a page for GC/WL! (data page, lpa=" << transaction->LPA << " ppa=" << ppa << " expected=" << transaction->PPA << " NO_PPA=" << NO_PPA << ")")
 					}
 				}
 				break;
@@ -151,7 +160,21 @@ namespace SSD_Components
 					_my_instance->address_mapping_unit->Remove_barrier_for_accessing_lpa(transaction->Stream_id, transaction->LPA);
 					DEBUG(Simulator->Time() << ": LPA=" << (MVPN_type)transaction->LPA << " unlocked!!");
 				}
-				pbke->Blocks[((NVM_Transaction_Flash_WR*)transaction)->RelatedErase->Address.BlockID].Erase_transaction->Page_movement_activities.remove((NVM_Transaction_Flash_WR*)transaction);
+				{
+					NVM_Transaction_Flash_ER* erase_tr = pbke->Blocks[((NVM_Transaction_Flash_WR*)transaction)->RelatedErase->Address.BlockID].Erase_transaction;
+					erase_tr->Page_movement_activities.remove((NVM_Transaction_Flash_WR*)transaction);
+					//Concordia (Section 3.5): a GC that relocated PPN-tracked pages erases the block only after the host has
+					//acknowledged the old-to-new PPN mappings. The pre-relocation handshake (PTE lock, TLB invalidation) and
+					//the post-relocation handshake (PTE / CMD update) are both charged here. A NULL entry keeps the erase
+					//transaction not ready until the handshakes are over.
+					if (Concordia_Ext::Tracked_GC_Sync_Latency > 0 && erase_tr->Tracked_relocations > 0
+						&& erase_tr->Page_movement_activities.size() == 0) {
+						erase_tr->Tracked_relocations = 0;
+						erase_tr->Page_movement_activities.push_back(NULL);
+						Concordia_Ext::STAT_tracked_gc_sync_blocks++;
+						Simulator->Register_sim_event(Simulator->Time() + 2 * Concordia_Ext::Tracked_GC_Sync_Latency, _my_instance, erase_tr, 0);
+					}
+				}
 				break;
 			case Transaction_Type::ERASE:
 				pbke->Ongoing_erase_operations.erase(pbke->Ongoing_erase_operations.find(transaction->Address.BlockID));
@@ -179,6 +202,10 @@ namespace SSD_Components
 
 	void GC_and_WL_Unit_Base::Execute_simulator_event(MQSimEngine::Sim_Event* ev)
 	{
+		//Concordia: the host has acknowledged the relocation of the PPN-tracked pages, the block can be erased now
+		NVM_Transaction_Flash_ER* erase_tr = (NVM_Transaction_Flash_ER*)ev->Parameters;
+		erase_tr->Page_movement_activities.remove((NVM_Transaction_Flash_WR*)NULL);
+		tsu->Service_chip_if_idle(erase_tr->Address.ChannelID, erase_tr->Address.ChipID);
 	}
 
 	GC_Block_Selection_Policy_Type GC_and_WL_Unit_Base::Get_gc_policy()

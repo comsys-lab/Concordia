@@ -1,0 +1,40 @@
+# Llama 4 400B (MoE) inference, Tier 1 = 12.5% of the off-chip memory capacity (Section 4 default)
+name: llama4_400b_infer
+system: system/tpu8i_infer.yaml
+model: models/llama4_400b.yaml
+workload: workloads/llama4_infer.yaml
+
+tier1_ratio: 0.125
+phases: [prefill, decode]
+archs: [hbm_only, baseline, baseline_contig, utd, ideal, concordia_nc, concordia]
+seed: 1
+
+simulation:
+  layers_simulated: 8          # simulate 8 layers and scale (null = all; even number: 4 dense + 4 MoE layers); with fewer than 8
+                               # layers the scaled Tier 1 is smaller than one layer and the migration volume is overestimated
+  placement_unit_kb: 2048      # data placement granularity (Tier 1 <-> Tier 2 migration unit)
+  hide_output_write_cost: true # off-chip write of op outputs (ofmap, attention out, KV append) is hidden
+
+scalesim:
+  backend: auto                # auto | scalesim | analytical
+  max_operand_elements: 2000000
+
+placement:
+  policy: belady               # oracle placement (Section 2.1 / Section 4 near-oracle DeepTM substitute)
+  access_mode: promote_on_access   # promote_on_access | direct
+  lookahead_ops: 4             # proactive promotion / demotion distance
+  shadow_copy: none            # none: every block lives in exactly one tier (promotion TRIMs the Tier 2 copy,
+                               # demotion writes it back), as in page-migration based tiering (UTD / DeepTM);
+                               # read_only: model parameters keep their Tier 2 copy (demotion needs no write-back)
+  staging_layers: 1            # Tier 1 staging area for proactive migration (in layers of data)
+
+concordia:
+  hotness_threshold: 5         # Section 2.3 definition (used for the Fig. 3 analysis)
+  upper_bound_margin_units: 0
+
+mqsim:
+  modes: [full, ideal, nogc]   # nogc / ideal are used for the GC / FTL breakdown
+  max_occupancy: 0.85          # SSD preconditioning occupancy upper bound
+  parallel: 16
+  timeout_s: null
+  steady_state: {window: 5, tolerance: 0.05, report_runs: 5, max_replays: 15}

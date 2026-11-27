@@ -8,6 +8,12 @@ phases:
   prefill:
     batch: 4
     input_len: 65536
+    # Chunked prefill (not specified in the paper): tokens per sequence processed per pass over the layers
+    # (x batch 4 = 1,280 tokens per iteration). Every chunk reuses the model parameters and reads the KV cache
+    # of the previous chunks. null = the whole prompt in one pass (Tier 2 traffic is then completely hidden
+    # behind the computation and TTFT equals the HBM-only TTFT for every architecture).
+    chunk_tokens: 320
+    # sample_chunks: [...]        # chunk indices to simulate (default: 8 chunks, denser at the start)
   decode:
     batch: 16
     input_len: 65536

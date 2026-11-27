@@ -1,0 +1,10 @@
+# Qwen 2.5 32B training (Table 3)
+mode: training
+parallelism: {dp: 64, tp: 2, pp: 1, ep: null}   # data / tensor / pipeline / expert
+accelerator_chips: 128
+dtype: {weight: bf16, activation: bf16, kv_cache: bf16, optimizer: fp32}
+phases:
+  train:
+    seq_len: 8192
+    global_batch: 2048           # sequences per iteration over all data-parallel replicas (32 per replica)
+    grad_accum: 32               # optimizer step every 32 iterations (not part of the simulated iteration)

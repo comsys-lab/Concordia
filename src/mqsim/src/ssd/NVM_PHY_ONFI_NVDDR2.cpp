@@ -159,8 +159,12 @@ namespace SSD_Components {
 				}
 				targetChip->Suspend(transaction_list.front()->Address.DieID);
 				dieBKE->PrepareSuspend();
-				if (chipBKE->OngoingDieCMDTransfers.size()) {
-					chipBKE->PrepareSuspend();
+				//Fix: upstream marked the chip as having a suspended command (and reset the active-die count) only when a
+				//die command transfer was ongoing. Otherwise the suspended command was never resumed and the suspended die
+				//stayed counted as active, so the chip never returned to IDLE (deadlock: chip stuck in WRITING/ERASING).
+				chipBKE->HasSuspend = true;
+				if (chipBKE->No_of_active_dies > 0) {
+					chipBKE->No_of_active_dies--;
 				}
 			} else {
 				PRINT_ERROR("Read suspension is not supported!")
@@ -424,7 +428,7 @@ namespace SSD_Components {
 					}
 				}
 				if (chipBKE->Status == ChipStatus::IDLE) {
-					if (dieBKE->Suspended) {
+					if (chipBKE->HasSuspend) {//Fix: resume the suspended die, which is not necessarily the die of this read
 						send_resume_command_to_chip(targetChip, chipBKE);
 					}
 				}
@@ -677,12 +681,18 @@ namespace SSD_Components {
 	inline void NVM_PHY_ONFI_NVDDR2::send_resume_command_to_chip(NVM::FlashMemory::Flash_Chip* chip, ChipBookKeepingEntry* chipBKE)
 	{
 		//DEBUG2("Chip " << chip->ChannelID << ", " << chip->ChipID << ": resume command " )
+		//Fix: upstream resumed every die of the chip (also dies without a suspended command) and did not count the
+		//resumed die as active again. Only suspended dies are resumed and they are counted in No_of_active_dies.
+		chipBKE->PrepareResume();
 		for (unsigned int i = 0; i < die_no_per_chip; i++) {
 			DieBookKeepingEntry *dieBKE = &chipBKE->Die_book_keeping_records[i];
+			if (!dieBKE->Suspended) {
+				continue;
+			}
 			//Since the time required to send the resume command is very small, MQSim ignores it to simplify the simulation
 			dieBKE->PrepareResume();
-			chipBKE->PrepareResume();
 			chip->Resume(dieBKE->ActiveCommand->Address[0].DieID);
+			chipBKE->No_of_active_dies++;
 			switch (dieBKE->ActiveCommand->CommandCode) {
 				case CMD_READ_PAGE:
 				case CMD_READ_PAGE_MULTIPLANE:
@@ -701,7 +711,6 @@ namespace SSD_Components {
 					chipBKE->Status = ChipStatus::ERASING;
 					break;
 			}
-
 		}
 	}
 }

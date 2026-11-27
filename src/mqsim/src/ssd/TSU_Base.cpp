@@ -1,5 +1,6 @@
 #include <string>
 #include "TSU_Base.h"
+#include "Concordia_Ext.h"
 
 #define TRTOSTR(TR) (TR->Type == Transaction_Type::READ ? "Read, " : (TR->Type == Transaction_Type::WRITE ? "Write, " : "Erase, ") )
 
@@ -86,7 +87,7 @@ namespace SSD_Components
 				if (transaction_is_ready(*it) && (*it)->Address.DieID == dieID && !(planeVector & 1 << (*it)->Address.PlaneID))
 				{
 					//Check for identical pages when running multiplane command
-					if (planeVector == 0 || (*it)->Address.PageID == pageID)
+					if (planeVector == 0 || (Concordia_Ext::Multiplane_Commands && (*it)->Address.PageID == pageID))
 					{
 						(*it)->SuspendRequired = suspensionRequired;
 						planeVector |= 1 << (*it)->Address.PlaneID;
@@ -106,7 +107,7 @@ namespace SSD_Components
 					if (transaction_is_ready(*it) && (*it)->Address.DieID == dieID && !(planeVector & 1 << (*it)->Address.PlaneID))
 					{
 						//Check for identical pages when running multiplane command
-						if (planeVector == 0 || (*it)->Address.PageID == pageID)
+						if (planeVector == 0 || (Concordia_Ext::Multiplane_Commands && (*it)->Address.PageID == pageID))
 						{
 							(*it)->SuspendRequired = suspensionRequired;
 							planeVector |= 1 << (*it)->Address.PlaneID;

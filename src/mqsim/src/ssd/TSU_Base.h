@@ -99,6 +99,16 @@ protected:
 		}
 	}
 
+public:
+	//Concordia: a queued transaction became ready without a chip / channel event (delayed erase)
+	void Service_chip_if_idle(flash_channel_ID_type channel_id, flash_chip_ID_type chip_id)
+	{
+		NVM::FlashMemory::Flash_Chip* chip = _NVMController->Get_chip(channel_id, chip_id);
+		if (_NVMController->Get_channel_status(channel_id) == BusChannelStatus::IDLE
+			&& _NVMController->GetChipStatus(chip) == ChipStatus::IDLE) {
+			process_chip_requests(chip);
+		}
+	}
 private:
 	bool transaction_is_ready(NVM_Transaction_Flash* transaction)
 	{

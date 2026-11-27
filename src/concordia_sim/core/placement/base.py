@@ -19,6 +19,7 @@ class T2Event:
     cause: str         # promotion | demotion | direct | release
     hot: bool
     access_op: int     # op index of the access that caused the event
+    issue_rel: int = 0 # issue op relative to the window start without clamping (negative = previous window)
 
 
 class PlacementPolicy:

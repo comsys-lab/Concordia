@@ -1,0 +1,9 @@
+name: qwen2.5-72b
+num_layers: 80
+hidden: 8192
+num_q_heads: 64
+num_kv_heads: 8
+head_dim: 128
+ffn_hidden: 29568
+vocab: 152064        # LM head / embedding are not modeled (<1% of the weights)
+moe: null            # dense model

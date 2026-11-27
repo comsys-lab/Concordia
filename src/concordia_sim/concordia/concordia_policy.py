@@ -50,17 +50,21 @@ class ConcordiaPolicy(Tier2Policy):
         return self.cold_alloc.alloc(n)
 
     def observe_first_window(self, events_copy0, blocks):
-        units = 0
+        # hot pages written to Tier 2 in every reservation window of the first (warm-up) trace window
+        sub_of = getattr(self, "sub_of", lambda op: 0)
+        per_sub = {}
         for e in events_copy0:
             if e.kind == "write" and e.cause == "demotion" and e.hot:
-                units += self.block_units(e.block)
-        self.first_window_hot_units = units
-        self.hdm.record_first_window(self.window_type, units)
+                s = sub_of(e.op)
+                per_sub[s] = per_sub.get(s, 0) + self.block_units(e.block)
+        self.first_window_hot_units = sum(per_sub.values())
+        for s in range(getattr(self, "n_sub", 1)):
+            self.hdm.record_first_window((self.window_type, s), per_sub.get(s, 0))
 
-    def begin_window(self):
+    def begin_window(self, sub=0):
         self.steady = True
-        ub = self.hdm.upper_bound(self.window_type)
-        return self.twm.reserve(self.window_type, ub, self.cmd)
+        ub = self.hdm.upper_bound((self.window_type, sub))
+        return self.twm.reserve((self.window_type, sub), ub, self.cmd)
 
     def alloc_write(self, block, hot, nunits):
         if hot:

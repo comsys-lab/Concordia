@@ -169,6 +169,7 @@ namespace SSD_Components
 		void Start_servicing_writes_for_overfull_plane(const NVM::FlashMemory::Physical_Page_Address plane_address);
 		//Concordia extensions
 		bool Concordia_issue_tp_write(stream_id_type stream_id, MVPN_type mvpn);//returns false if the TP is locked by GC
+		void Concordia_schedule_persist(sim_time_type when, uint64_t stream_and_mvpn);
 		bool Concordia_trim(stream_id_type stream_id, LPA_type lpa);//returns true if a valid mapping was invalidated
 		void Concordia_precondition(stream_id_type stream_id, double occupancy);
 	private:

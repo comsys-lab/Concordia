@@ -68,6 +68,11 @@ namespace SSD_Components
 		uint64_t Sum_read_delay = 0, Sum_write_delay = 0;               //Arrival -> completion
 		sim_time_type First_read_arrival = INVALID_TIME, Last_read_completion = 0;
 		sim_time_type First_write_arrival = INVALID_TIME, Last_write_completion = 0;
+		//Busy time: total time during which at least one read (write) request of the replay is outstanding
+		//(arrival -> completion). bytes / busy time is the throughput while the device is actually serving requests.
+		uint64_t Outstanding_reads = 0, Outstanding_writes = 0;
+		sim_time_type Read_busy_since = 0, Write_busy_since = 0;
+		uint64_t Read_busy_time = 0, Write_busy_time = 0;
 	};
 
 	struct Concordia_Deferred_Write
@@ -89,6 +94,17 @@ namespace SSD_Components
 		static unsigned int FTL_Core_Count;
 		static bool Mapping_Update_On_Critical_Path;
 		static bool GC_Disabled;
+		static unsigned int Mapping_Persist_Window; //max. pages that are programmed but wait for their mapping to be persisted (0 = DRAM buffer capacity)
+		static unsigned int Destage_Depth_Per_Plane; //pages per plane that the write buffer may have in flight to the flash (MQSim default: 1)
+		static bool Multiplane_Commands;           //false: one page command per die at a time (deterministic program throughput)
+		static bool Lazy_Trim_Persist;             //TRIM invalidations are written back with the next update of the same TP
+		//Host-side FTL (UTD / FlatFlash): the FTL work of this SSD is processed by host CPU threads that are shared with
+		//the other SSDs of the host. The processing time of every FTL job is multiplied by this factor (1 = device FTL).
+		static double FTL_Processing_Scale;
+		//Coherence-aware page relocation (Section 3.5): a GC that relocates PPN-tracked pages synchronizes the host
+		//twice (before the relocation: lock the PTEs; after it: update the PTEs and the CMD). The block is erased only
+		//after both handshakes; ns per handshake, 0 = not modeled.
+		static sim_time_type Tracked_GC_Sync_Latency;
 
 		//----- helpers -----
 		static bool Active() { return FTL_Mode != Concordia_FTL_Mode::VANILLA; }
@@ -106,8 +122,9 @@ namespace SSD_Components
 		//Called after the mapping of a user write was updated. Returns the TP generation that must complete
 		//before the write is durable (0 = nothing to wait for).
 		static void On_user_write_mapped(NVM_Transaction_Flash_WR* tr);
-		static void On_gc_write_mapped(stream_id_type stream_id, LPA_type lpa);
+		static bool On_gc_write_mapped(stream_id_type stream_id, LPA_type lpa);//true: the page is PPN-tracked
 		static uint64_t Persist(stream_id_type stream_id, LPA_type lpa);
+		static void Persist_translation_page(uint64_t stream_and_mvpn);//deferred persist of a reservation
 		static void On_tp_write_done(stream_id_type stream_id, uint32_t mvpn);
 		//Returns true if the completion of the write must be deferred (it is then queued internally)
 		static bool Defer_write_completion(NVM_Transaction_Flash* tr);
@@ -128,7 +145,7 @@ namespace SSD_Components
 		static uint64_t STAT_bypass_reads, STAT_translated_reads, STAT_preexec_writes, STAT_conventional_writes;
 		static uint64_t STAT_reserve_cmds, STAT_reserved_pages, STAT_reserve_tp_updates;
 		static uint64_t STAT_trim_cmds, STAT_trimmed_pages, STAT_tp_persist_requests, STAT_tp_persist_coalesced;
-		static uint64_t STAT_deferred_writes, STAT_tracked_gc_relocations;
+		static uint64_t STAT_deferred_writes, STAT_tracked_gc_relocations, STAT_tracked_gc_sync_blocks;
 		static uint64_t STAT_sum_ftl_wait_ns, STAT_ftl_jobs;
 	private:
 		struct TP_State
@@ -146,6 +163,7 @@ namespace SSD_Components
 		static std::unordered_map<uint64_t, TP_State> tp_states;
 		static std::unordered_set<uint64_t> reserved_lpas;
 		static std::unordered_set<uint64_t> tracked_lpas;
+		static std::unordered_set<uint64_t> reserved_single_lpas;//reserved by a single-page reservation command
 		static std::vector<std::pair<std::string, std::vector<Concordia_Replay_Stat>*>> replay_stats;
 		static uint64_t key(stream_id_type s, uint64_t v) { return (((uint64_t)s) << 56) | v; }
 		static void issue_tp_write(stream_id_type stream_id, uint32_t mvpn, TP_State& st);

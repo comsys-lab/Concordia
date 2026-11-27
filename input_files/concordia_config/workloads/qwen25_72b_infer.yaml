@@ -1,0 +1,18 @@
+# Qwen 2.5 72B inference (Table 3): disaggregated serving, prefill and decode evaluated separately
+mode: inference
+serving: disaggregated
+parallelism: {dp: 1, tp: 2, pp: 1, ep: null}   # data / tensor / pipeline / expert
+accelerator_chips: 2
+dtype: {weight: fp8, activation: bf16, kv_cache: bf16}
+phases:
+  prefill:
+    batch: 4
+    input_len: 65536
+    # Chunked prefill (not specified in the paper): tokens per sequence processed per pass over the layers.
+    # null = the whole prompt in one pass. 320 is the value calibrated for Llama 3.1.
+    chunk_tokens: 320
+  decode:
+    batch: 16
+    input_len: 65536
+    output_len: 8192
+    sample_steps: [0, 2048, 4096, 6144, 8191]   # representative decode steps (TPOT = mean)

@@ -491,6 +491,22 @@ void Device_Parameter_Set::XML_deserialize(rapidxml::xml_node<> *node)
 				std::string val = param->value();
 				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
 				SSD_Components::Concordia_Ext::GC_Disabled = (val.compare("TRUE") == 0);
+			} else if (strcmp(param->name(), "Mapping_Persist_Window") == 0) {
+				SSD_Components::Concordia_Ext::Mapping_Persist_Window = std::stoul(std::string(param->value()));
+			} else if (strcmp(param->name(), "Destage_Depth_Per_Plane") == 0) {
+				SSD_Components::Concordia_Ext::Destage_Depth_Per_Plane = std::max(1ul, std::stoul(std::string(param->value())));
+			} else if (strcmp(param->name(), "Multiplane_Commands") == 0) {
+				std::string val = param->value();
+				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
+				SSD_Components::Concordia_Ext::Multiplane_Commands = (val.compare("FALSE") != 0);
+			} else if (strcmp(param->name(), "Lazy_Trim_Persist") == 0) {
+				std::string val = param->value();
+				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
+				SSD_Components::Concordia_Ext::Lazy_Trim_Persist = (val.compare("FALSE") != 0);
+			} else if (strcmp(param->name(), "FTL_Processing_Scale") == 0) {
+				SSD_Components::Concordia_Ext::FTL_Processing_Scale = std::max(0.0, std::stod(std::string(param->value())));
+			} else if (strcmp(param->name(), "Tracked_GC_Sync_Latency") == 0) {
+				SSD_Components::Concordia_Ext::Tracked_GC_Sync_Latency = std::stoull(std::string(param->value()));
 			} else if (strcmp(param->name(), "CMT_Capacity") == 0) {
 				std::string val = param->value();
 				CMT_Capacity = std::stoul(val);

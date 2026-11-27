@@ -20,8 +20,17 @@ class T2WriteManager:
         self.stats = {"reserved_units": 0, "preexec_units": 0, "overflow_units": 0, "standard_units": 0}
 
     def reserve(self, window_type, upper_bound_units, cmd):
-        units = self.hot_alloc.alloc(upper_bound_units) if upper_bound_units > 0 else []
-        e = ReservationEntry(upper_bound=upper_bound_units, units=units)
+        # reserved LPNs that the previous reservation window did not use are carried over
+        carry = self.entry.units[self.entry.cursor:] if self.entry is not None else []
+        new_units = max(0, upper_bound_units - len(carry))
+        units = self.hot_alloc.alloc(new_units) if new_units > 0 else []
+        e = ReservationEntry(upper_bound=upper_bound_units, units=carry + units)
+        if carry:
+            e.start_lpn, e.end_lpn, e.next_lpn = e.units[0], e.units[-1] + 1, e.units[0]
+            cmd.reservation[window_type] = e
+            self.entry = e
+            self.stats["reserved_units"] += len(units)
+            return [Cmd("RSV", units, 0, hot=True, cause="reservation")] if units else []
         if units:
             e.start_lpn, e.end_lpn, e.next_lpn = units[0], units[-1] + 1, units[0]
         cmd.reservation[window_type] = e

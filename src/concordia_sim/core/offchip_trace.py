@@ -67,6 +67,13 @@ class AddressSpace:
             per_region = operand.bytes / t.num_regions
             for r in range(t.num_regions):
                 self._range_blocks(t, r * t.region_bytes, tokens * t.token_bytes, per_region, out)
+        elif operand.part[0] == "kv_range":
+            start = min(operand.part[1], t.region_tokens - 1)
+            tokens = min(operand.part[2], t.region_tokens - start)
+            per_region = operand.bytes / t.num_regions
+            for r in range(t.num_regions):
+                self._range_blocks(t, r * t.region_bytes + start * t.token_bytes, tokens * t.token_bytes,
+                                   per_region, out)
         elif operand.part[0] == "kv_token":
             tok = min(operand.part[1], t.region_tokens - 1)
             per_region = operand.bytes / t.num_regions
@@ -109,6 +116,6 @@ def write_offchip_trace(exp, window, timeline, tag):
             s, e = timeline[i]
             for o in op.operands:
                 t = window.tensors[o.tensor]
-                part = "" if o.part is None else f"{o.part[0]}:{o.part[1]}"
+                part = "" if o.part is None else ":".join(str(x) for x in o.part)
                 f.write(f"{i},{op.name},{op.layer},{s:.0f},{e:.0f},{op.t_compute*1e9:.0f},{o.tensor},{t.kind},{o.rw},{o.bytes},{part}\n")
     return path

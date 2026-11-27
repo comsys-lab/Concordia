@@ -15,6 +15,12 @@ namespace SSD_Components
 	unsigned int Concordia_Ext::FTL_Core_Count = 4;
 	bool Concordia_Ext::Mapping_Update_On_Critical_Path = true;
 	bool Concordia_Ext::GC_Disabled = false;
+	bool Concordia_Ext::Lazy_Trim_Persist = true;
+	double Concordia_Ext::FTL_Processing_Scale = 1.0;
+	sim_time_type Concordia_Ext::Tracked_GC_Sync_Latency = 0;
+	bool Concordia_Ext::Multiplane_Commands = true;
+	unsigned int Concordia_Ext::Destage_Depth_Per_Plane = 1;
+	unsigned int Concordia_Ext::Mapping_Persist_Window = 0;
 	void (*Concordia_Ext::Deferred_write_completion_handler)(const Concordia_Deferred_Write&) = NULL;
 
 	Address_Mapping_Unit_Page_Level* Concordia_Ext::amu = NULL;
@@ -24,6 +30,7 @@ namespace SSD_Components
 	std::unordered_map<uint64_t, Concordia_Ext::TP_State> Concordia_Ext::tp_states;
 	std::unordered_set<uint64_t> Concordia_Ext::reserved_lpas;
 	std::unordered_set<uint64_t> Concordia_Ext::tracked_lpas;
+	std::unordered_set<uint64_t> Concordia_Ext::reserved_single_lpas;
 	std::vector<std::pair<std::string, std::vector<Concordia_Replay_Stat>*>> Concordia_Ext::replay_stats;
 
 	uint64_t Concordia_Ext::STAT_user_reads = 0, Concordia_Ext::STAT_user_writes = 0, Concordia_Ext::STAT_mapping_reads = 0, Concordia_Ext::STAT_mapping_writes = 0;
@@ -31,7 +38,7 @@ namespace SSD_Components
 	uint64_t Concordia_Ext::STAT_bypass_reads = 0, Concordia_Ext::STAT_translated_reads = 0, Concordia_Ext::STAT_preexec_writes = 0, Concordia_Ext::STAT_conventional_writes = 0;
 	uint64_t Concordia_Ext::STAT_reserve_cmds = 0, Concordia_Ext::STAT_reserved_pages = 0, Concordia_Ext::STAT_reserve_tp_updates = 0;
 	uint64_t Concordia_Ext::STAT_trim_cmds = 0, Concordia_Ext::STAT_trimmed_pages = 0, Concordia_Ext::STAT_tp_persist_requests = 0, Concordia_Ext::STAT_tp_persist_coalesced = 0;
-	uint64_t Concordia_Ext::STAT_deferred_writes = 0, Concordia_Ext::STAT_tracked_gc_relocations = 0;
+	uint64_t Concordia_Ext::STAT_deferred_writes = 0, Concordia_Ext::STAT_tracked_gc_relocations = 0, Concordia_Ext::STAT_tracked_gc_sync_blocks = 0;
 	uint64_t Concordia_Ext::STAT_sum_ftl_wait_ns = 0, Concordia_Ext::STAT_ftl_jobs = 0;
 
 	void Concordia_Ext::Reset()
@@ -39,13 +46,14 @@ namespace SSD_Components
 		tp_states.clear();
 		reserved_lpas.clear();
 		tracked_lpas.clear();
+		reserved_single_lpas.clear();
 		ftl_core_free_time.assign(std::max(1u, FTL_Core_Count), 0);
 		STAT_user_reads = STAT_user_writes = STAT_mapping_reads = STAT_mapping_writes = 0;
 		STAT_gc_reads = STAT_gc_writes = STAT_erases = 0;
 		STAT_bypass_reads = STAT_translated_reads = STAT_preexec_writes = STAT_conventional_writes = 0;
 		STAT_reserve_cmds = STAT_reserved_pages = STAT_reserve_tp_updates = 0;
 		STAT_trim_cmds = STAT_trimmed_pages = STAT_tp_persist_requests = STAT_tp_persist_coalesced = 0;
-		STAT_deferred_writes = STAT_tracked_gc_relocations = 0;
+		STAT_deferred_writes = STAT_tracked_gc_relocations = STAT_tracked_gc_sync_blocks = 0;
 		STAT_sum_ftl_wait_ns = STAT_ftl_jobs = 0;
 	}
 
@@ -96,6 +104,9 @@ namespace SSD_Components
 				}
 			}
 			if (timed && cost > 0) {
+				if (FTL_Processing_Scale != 1.0) {//host-side FTL shared with the other SSDs of the host
+					cost = (sim_time_type)(cost * FTL_Processing_Scale + 0.5);
+				}
 				sim_time_type done = Occupy_ftl_cores(cost);
 				if (done > ready) {
 					ready = done;
@@ -202,6 +213,9 @@ namespace SSD_Components
 			//Mapping was pre-executed by a reservation command: no mapping update on the critical path
 			STAT_preexec_writes++;
 			tracked_lpas.insert(k);
+			if (reserved_single_lpas.erase(k) > 0) {
+				Persist(tr->Stream_id, tr->LPA);//per-page pre-execution: background translation page write
+			}
 			return;
 		}
 		STAT_conventional_writes++;
@@ -211,15 +225,17 @@ namespace SSD_Components
 		tr->Concordia_persist_gen = Persist(tr->Stream_id, tr->LPA);
 	}
 
-	void Concordia_Ext::On_gc_write_mapped(stream_id_type stream_id, LPA_type lpa)
+	bool Concordia_Ext::On_gc_write_mapped(stream_id_type stream_id, LPA_type lpa)
 	{
 		if (!Active()) {
-			return;
+			return false;
 		}
-		if (tracked_lpas.find(key(stream_id, lpa)) != tracked_lpas.end()) {
+		bool tracked = tracked_lpas.find(key(stream_id, lpa)) != tracked_lpas.end();
+		if (tracked) {
 			STAT_tracked_gc_relocations++;//requires host PPN synchronization (CFB handler)
 		}
 		Persist(stream_id, lpa);
+		return tracked;
 	}
 
 	//------------------------------------------------------------------------------------------
@@ -241,15 +257,42 @@ namespace SSD_Components
 			if (reserved_lpas.insert(key(stream_id, lpa)).second) {
 				STAT_reserved_pages++;
 				mvpns.insert((uint32_t)(lpa / entries_per_tp));
+				if (page_count == 1) {
+					reserved_single_lpas.insert(key(stream_id, lpa));
+				}
 			}
+		}
+		if (page_count == 1) {
+			//Per-page pre-execution (non-contiguous LPNs, Concordia-NC): the PPN allocation and the mapping update
+			//of the page are processed ahead of the write, but its mapping entry lies in a translation page of its
+			//own. That translation page is written when the page is programmed (in the background, the write does
+			//not wait for it), so pre-execution does not reduce the number of translation page writes (Section 2.3).
+			if (FTL_Mode == Concordia_FTL_Mode::CONVENTIONAL && FTL_Update_Latency > 0 && !mvpns.empty()) {
+				Occupy_ftl_cores(FTL_Update_Latency);
+			}
+			return;
 		}
 		for (auto mvpn : mvpns) {
 			STAT_reserve_tp_updates++;
 			if (FTL_Mode == Concordia_FTL_Mode::CONVENTIONAL && FTL_Update_Latency > 0) {
-				Occupy_ftl_cores(FTL_Update_Latency);//one range update per translation page
+				//One range update per translation page and reservation command. The mapping is persisted when the
+				//firmware has processed the update, so the per-page reservations of non-contiguous LPNs (one command
+				//per page) reach the flash translation pages one after another, like conventional mapping updates,
+				//instead of being merged into a single program per translation page.
+				sim_time_type done = Occupy_ftl_cores(FTL_Update_Latency);
+				if (done > Simulator->Time() && amu != NULL) {
+					uint64_t k = (((uint64_t)stream_id) << 32) | (uint64_t)mvpn;
+					amu->Concordia_schedule_persist(done, k);
+					continue;
+				}
 			}
 			Persist(stream_id, (LPA_type)mvpn * entries_per_tp);
 		}
+	}
+
+	void Concordia_Ext::Persist_translation_page(uint64_t stream_and_mvpn)
+	{
+		Persist((stream_id_type)(stream_and_mvpn >> 32), (LPA_type)(stream_and_mvpn & 0xffffffff) * entries_per_tp);
 	}
 
 	void Concordia_Ext::Handle_trim(stream_id_type stream_id, LPA_type start_lpa, LPA_type page_count, bool deferred)
@@ -272,7 +315,20 @@ namespace SSD_Components
 			if (FTL_Mode == Concordia_FTL_Mode::CONVENTIONAL && FTL_Update_Latency > 0) {
 				Occupy_ftl_cores(FTL_Update_Latency);
 			}
-			Persist(stream_id, (LPA_type)mvpn * entries_per_tp);
+			if (Lazy_Trim_Persist) {
+				//The invalidated entries only make the cached translation page dirty; they are written back together
+				//with the next mapping update of the same translation page (no dedicated translation page program)
+				STAT_tp_persist_requests++;
+				STAT_tp_persist_coalesced++;
+				if (Persist_enabled()) {
+					TP_State& st = tp_states[key(stream_id, mvpn)];
+					if (st.In_flight) {
+						st.Dirty_again = true;
+					}
+				}
+			} else {
+				Persist(stream_id, (LPA_type)mvpn * entries_per_tp);
+			}
 		}
 	}
 
@@ -311,14 +367,14 @@ namespace SSD_Components
 			std::ofstream f(rs.first + ".replay.csv");
 			f << "replay,first_arrival_ns,last_arrival_ns,last_completion_ns,read_requests,write_requests,mgmt_requests,read_bytes,write_bytes,"
 				<< "sum_read_device_ns,sum_write_device_ns,sum_read_delay_ns,sum_write_delay_ns,"
-				<< "first_read_arrival_ns,last_read_completion_ns,first_write_arrival_ns,last_write_completion_ns\n";
+				<< "first_read_arrival_ns,last_read_completion_ns,first_write_arrival_ns,last_write_completion_ns,read_busy_ns,write_busy_ns\n";
 			for (size_t i = 0; i < rs.second->size(); i++) {
 				Concordia_Replay_Stat& s = (*rs.second)[i];
 				auto t = [](sim_time_type v) { return v == INVALID_TIME ? std::string("-1") : std::to_string(v); };
 				f << i << "," << t(s.First_arrival) << "," << s.Last_arrival << "," << s.Last_completion << ","
 					<< s.Read_requests << "," << s.Write_requests << "," << s.Mgmt_requests << "," << s.Read_bytes << "," << s.Write_bytes << ","
 					<< s.Sum_read_device_time << "," << s.Sum_write_device_time << "," << s.Sum_read_delay << "," << s.Sum_write_delay << ","
-					<< t(s.First_read_arrival) << "," << s.Last_read_completion << "," << t(s.First_write_arrival) << "," << s.Last_write_completion << "\n";
+					<< t(s.First_read_arrival) << "," << s.Last_read_completion << "," << t(s.First_write_arrival) << "," << s.Last_write_completion << "," << s.Read_busy_time << "," << s.Write_busy_time << "\n";
 			}
 			f.close();
 		}
@@ -348,6 +404,8 @@ namespace SSD_Components
 				<< "  \"tp_persist_coalesced\": " << STAT_tp_persist_coalesced << ",\n"
 				<< "  \"deferred_writes\": " << STAT_deferred_writes << ",\n"
 				<< "  \"tracked_gc_relocations\": " << STAT_tracked_gc_relocations << ",\n"
+				<< "  \"tracked_gc_sync_blocks\": " << STAT_tracked_gc_sync_blocks << ",\n"
+				<< "  \"ftl_processing_scale\": " << FTL_Processing_Scale << ",\n"
 				<< "  \"ftl_jobs\": " << STAT_ftl_jobs << ",\n"
 				<< "  \"sum_ftl_wait_ns\": " << STAT_sum_ftl_wait_ns << "\n"
 				<< "}\n";

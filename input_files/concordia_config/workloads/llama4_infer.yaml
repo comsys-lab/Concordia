@@ -1,0 +1,21 @@
+# Llama 4 400B (MoE) inference (Table 3): disaggregated serving, prefill and decode evaluated separately
+mode: inference
+serving: disaggregated
+parallelism: {dp: 1, tp: 2, pp: 1, ep: 2}   # data / tensor / pipeline / expert
+accelerator_chips: 2
+dtype: {weight: fp8, activation: bf16, kv_cache: bf16}
+phases:
+  prefill:
+    batch: 4
+    input_len: 65536
+    # Chunked prefill (not specified in the paper): tokens per sequence processed per pass over the layers.
+    # null = the whole prompt in one pass. Every chunk routes tokens to all 128 experts, so the chunk is sized to
+    # give each expert one full PE-array height of tokens on average: 8192 x batch 4 / 128 experts = 256 tokens
+    # (with the 320 tokens of the dense models an expert GEMM would see 10 tokens and every chunk would stream
+    # all expert weights through Tier 1).
+    chunk_tokens: 8192
+  decode:
+    batch: 16
+    input_len: 65536
+    output_len: 8192
+    sample_steps: [0, 2048, 4096, 6144, 8191]   # representative decode steps (TPOT = mean)

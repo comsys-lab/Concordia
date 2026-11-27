@@ -1,7 +1,8 @@
 # TPU 8i-inspired inference accelerator (Table 2 of the paper)
 accelerator:
   name: tpu8i_like
-  clock_ghz: 1.0                 # cycles -> seconds
+  clock_ghz: 0.7                 # cycles -> seconds. Not given in the paper; 700 MHz is the published clock of
+                                 # TPU v1 and is used as the calibration point for the HBM-only decode time
   compute_dies_per_chip: 1
   cores_per_die: 2
   arrays_per_core: 2             # two 256x256 PE arrays per core
@@ -9,6 +10,12 @@ accelerator:
   scalesim_pod_grid: [1, 4]      # SCALE-Sim pods = 4 arrays of 256x256 (grid 1 x 4)
   onchip_sram_mb: 384            # split equally over the pods (96 MB each)
   sram_split: {ifmap: 0.333333, filter: 0.5, ofmap: 0.166667}   # 32 / 48 / 16 MB per pod
+  # Non-GEMM operators (RMSNorm, RoPE, softmax, SiLU, residual add) are not modeled by SCALE-Sim (GEMM/GEMV only).
+  # Their time is estimated analytically (src/concordia_sim/core/nongemm.py: an element-wise pass over the PE
+  # arrays, i.e. the SCALE-Sim cycle equation with K = steps per element) and added to the compute time.
+  non_gemm:
+    enabled: true
+    # steps_per_element: {rmsnorm: 3, rope: 4, softmax: 34, silu_mul: 18, residual: 1}
 
 memory:
   offchip_capacity_gb: 288       # Tier 1 + Tier 2 per chip (Tier 1 = tier1_ratio x 288 GB)
@@ -22,6 +29,23 @@ memory:
     lpn_unit_kb: 16              # Tier 2 allocation / migration unit = one flash page
     stripe_kb: 128               # striping over the SSDs of a chip
     max_request_kb: 16           # per-page Tier 2 requests (set e.g. 128 to merge contiguous LPNs into larger requests)
+    # UTD (FlatFlash) processes the FTL on the host CPU, whose FTL threads serve all SSDs of the host
+    # (Section 4.2: "host-side FTL processing under simultaneous bursts from multiple accelerators"). When enabled,
+    # the FTL processing time of the UTD runs is scaled by (accelerators x SSDs per accelerator x device FTL cores)
+    # / host_cores (core/mqsim_runner.py: host_ftl_scale). Neither value is given in the paper, so it is off by
+    # default and UTD uses the device-side FTL processing cost.
+    host_ftl: {enabled: false, host_cores: 16, accelerators_per_host: 8}
+  # Three-tier memory (Section 4.2, Table 5): host memory between HBM and the SSDs. ratio_to_tier1 = host memory
+  # capacity per chip / Tier 1 capacity (0 = two tiers).
+  # bandwidth_gbps: bandwidth of the host memory path = host-side PCIe 5.0 x16 root port (16 lanes x 32 GT/s x
+  #   128/130 / 8 = 63 GB/s). The paper does not give the host-side PCIe generation (assumption).
+  # shared_link: the host memory transfers share the accelerator-side PCIe link with the SSD data (the SSDs are
+  #   matched to the accelerator-side PCIe lanes, so there are no spare lanes): transfers of one direction are
+  #   served one after another. false = separate link, in parallel with the SSD streams.
+  host_memory: {ratio_to_tier1: 0, bandwidth_gbps: 63, shared_link: true}
+  # Memory system cost and power (Section 2.1 / 4.2, Fig. 1 and Table 4)
+  cost_per_gb: {hbm: 15.0, ssd: 0.3}
+  power_w: {hbm_stack: 30.0, ssd: 20.0}
 
 interconnect:
   topology: ring                 # within the tensor-parallel group

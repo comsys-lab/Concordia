@@ -89,6 +89,12 @@ namespace Host_Components
 		std::set<uint16_t> available_command_ids;
 		std::vector<Host_IO_Request*> request_queue_in_memory;
 		std::list<Host_IO_Request*> waiting_requests;//The I/O requests that are still waiting to be enqueued in the I/O queue (the I/O queue is full)
+		//Concordia: reads and writes use separate submission queues (each one half of the I/O queue), so that slow
+		//writes do not block reads at the head of a shared queue. waiting_requests holds the waiting reads.
+		std::list<Host_IO_Request*> waiting_write_requests;
+		unsigned int nvme_inflight_reads = 0, nvme_inflight_writes = 0;
+		bool nvme_can_enqueue(Host_IO_Request* request);
+		void nvme_enqueue(Host_IO_Request* request);
 		std::unordered_map<sim_time_type, Host_IO_Request*> nvme_software_request_queue;//The I/O requests that are enqueued in the I/O queue of the SSD device
 		void NVMe_update_and_submit_completion_queue_tail();
 

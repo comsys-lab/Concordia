@@ -21,7 +21,7 @@ namespace Host_Components
 		PCIe_Link(const sim_object_id_type& id, PCIe_Root_Complex* root_complex, PCIe_Switch* pcie_switch,
 			double lane_bandwidth_GBPs = 1, int lane_count = 4,
 			int tlp_header_size = 20,//tlp header size in a 64-bit machine
-			int tlp_max_payload_size = 128,
+			int tlp_max_payload_size = 4096,//Concordia: 4 KB max payload (the 128 B default adds 18% header overhead, which the lane bandwidth already excludes)
 			int dllp_ovehread = 6,
 			int ph_overhead = 2);
 		void Deliver(PCIe_Message*);
